@@ -16,13 +16,12 @@ You need an Apple silicon Mac with about 13 GB of free memory. It has only been 
 ```sh
 curl -LO https://github.com/p4cs-974/puli-blood/releases/latest/download/puli-blood-macos-arm64.tar.gz
 tar xzf puli-blood-macos-arm64.tar.gz && cd puli-blood
-hf download LoyalAI/Loyal-Puli-30B --local-dir models/Puli
-curl -LO https://github.com/p4cs-974/puli-blood/releases/latest/download/drafter.safetensors
+hf download p4cs-974/puli-blood --local-dir models/Puli
+mv models/Puli/drafter.safetensors .
 ./puli-blood serve
 ```
 
-The drafter (1.5 GB) is optional and makes replies faster. `hf` is the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli). The weights come
-from Loyal and are used unchanged. The first request loads the model.
+[p4cs-974/puli-blood](https://huggingface.co/p4cs-974/puli-blood) bundles Loyal's unchanged weights from [LoyalAI/Loyal-Puli-30B](https://huggingface.co/LoyalAI/Loyal-Puli-30B) together with the optional 4-bit drafter (1.5 GB), which makes replies faster. You can also download the weights from Loyal directly and grab `drafter.safetensors` from the [GitHub release](https://github.com/p4cs-974/puli-blood/releases/latest). `hf` is the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli). The first request loads the model.
 
 ```sh
 curl 127.0.0.1:8789/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Hello"}]}'

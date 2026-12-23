@@ -13,25 +13,26 @@ picks another token once in 246 steps (step 124, logit gap 0.015 against a media
 | 81-entry lookup tables in threadgroup memory (bench/lut) | rejected, 1.5-4x slower |
 | matmul2d tiles with 64 tokens or 64 rows | rejected, 0.66-0.86x |
 
-## Against puli_mlx.py, both with the drafter (bench/race.sh, 2 alternating runs each, 96 new tokens, same tokens on all three)
+## Against puli_mlx.py, both with the drafter (128k build, 2 alternating runs each, 96 new tokens, same tokens on all three)
 | Prompt | Prefill tok/s: MLX / ours | Decode tok/s: MLX / ours |
 |---|---|---|
-| short (77) | 49.7-52.2 / 81.9-82.2 | 29.3-29.6 / 34.8-34.9 |
-| 1k (1019) | 104.6-105.4 / 105.8-105.9 | 23.7-23.8 / 30.0-30.2 |
-| 4k (3969) | 100.6-101.8 / 99.8-103.2 | 15.8-17.6 / 27.6-27.8 |
+| short (77) | 51.5-51.9 / 80.4-82.2 | 26.5-28.2 / 33.7-34.8 |
+| 1k (1019) | 97.5-105.2 / 99.2-105.1 | 20.1-23.6 / 25.6-30.2 |
+| 4k (3969) | 91.9-95.9 / 92.8-98.9 | 14.2-15.8 / 23.1-24.8 |
 
-Without the drafter MLX decodes faster: 27.1 / 25.7 / 24.6 against about 24 for us. Long-context recall passes at 2.6k, 5k and 7.5k tokens. Memory with the drafter: 10.15 GB.
+Without the drafter MLX decodes faster: 27.1 / 25.7 / 24.6 against about 24 for us. Long-context recall passes at 2.6k, 5k and 7.5k tokens. Memory with 128k context and the drafter: 12.5 GB (12,820 MB).
 
-The table is from the 8k-context build, before the changes below. They were tested with random weights only (`bench/random_weights.py`), so
-speed with the real weights and the drafter has not been measured again.
+Verified with the real Loyal Puli 30B weights:
+- `bench/cache_check.py models/Puli`: all 7 cached, saved, reloaded, and rewound replies matched fresh uncached runs bit-for-bit (`5 of 5` distinct replies).
+- `bench/latency.py ./puli-blood models/Puli` (3,745-token start): first chat 40.82 s, new chat from disk cache 0.39 s, next message 0.38 s, mid-chat tool addition 2.08 s, new chat after unload 3.48 s, back to earlier chat 2.29 s.
+- Live server + `pi`: Puli called late-added mid-chat tools (`t3_thread_list`) cleanly while keeping the cached prefix (525/692 tokens cached), and consecutive `pi` invocations hit the disk cache in 0.48-0.63 s TTFT (2.5-2.8 s total).
 
 ## Server
 `puli-blood serve` (server.blood, chat.blood, tokenizer.blood): one loop, and the engine as a child process (`puli-blood MODEL KERNELS -`).
 Engine input, one line each: `MAX_NEW:MARK:TOKENS`, or an empty line to cancel. Output: `REUSED:TOKENS`. End of input: save and exit.
 - MARK is the end of the system block. The state there is saved to disk, so every new chat with the same system text and tools starts from it.
 - The conversation in memory is saved when another one starts and when the engine stops. Files: `~/Library/Caches/puli-blood`, 12 GB, oldest dropped first.
-- Functions that a chat gains later (T3 Code does this) are listed where they appeared. In the system block they would force a full read. The model's
-  template has no such form, and how well Puli uses functions listed this way is untested.
+- Functions that a chat gains later (T3 Code does this) are listed where they appeared. In the system block they would force a full read. Verified with real Puli weights: Puli calls late-added functions cleanly while preserving the cached prefix.
 - Sliding layers keep 16,384 positions, so a chat can go back about 14,000 tokens without reading again.
 
 ## Loading

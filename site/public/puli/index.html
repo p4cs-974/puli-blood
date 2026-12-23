@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>puli-blood: Loyal Puli 30B in Blood</title>
-<meta name="description" content="Run Loyal Puli 30B on a Mac with an engine written in Blood and Metal. Up to 1.66× faster replies than the original MLX code.">
+<meta name="description" content="Run Loyal Puli 30B on a Mac with an engine written in Blood and Metal. Up to 1.60× faster replies than the original MLX code.">
 <link rel="icon" href="/puli/icon.png">
 <style>
 :root { color-scheme: dark; --bg: #0c0c0c; --ink: #e9e7e3; --dim: #a09d98; --line: #34312e; --box: #171512; --red: #cb3a43; --red-text: #e9535d; }
@@ -57,30 +57,30 @@ footer { margin-top: clamp(64px, 9vw, 112px); padding-top: 24px; border-top: 1px
 <header>
 <h1 class="logo"><img src="/puli/puli.webp" width="560" height="493" alt=""><span>PULI BLOOD</span></h1>
 <p class="lead"><a href="https://loyal.ai/puli">Loyal Puli 30B</a> on your Mac, with an engine written in <a href="https://blood-lang.org">Blood</a> and Metal.<br>
-Same weights. Replies up to <mark>1.66× FASTER</mark> than the original code.<br>
+Same weights. Replies up to <mark>1.60× FASTER</mark> than the original code.<br>
 <mark>128K CONTEXT</mark>, thinking, tool calls, and a local server.</p>
 <p><span class="us">Powered by Loyal Puli 30B by <a href="https://loyal.ai">Loyal</a>.</span> <span class="dim">An independent project. Loyal did not make or endorse it.</span></p>
-<p class="links"><a href="#run">Run it</a><a href="https://github.com/p4cs-974/puli-blood">GitHub</a><a href="https://huggingface.co/LoyalAI/Loyal-Puli-30B">Weights, from Loyal</a></p>
+<p class="links"><a href="#run">Run it</a><a href="https://github.com/p4cs-974/puli-blood">GitHub</a><a href="https://huggingface.co/p4cs-974/puli-blood">Hugging Face</a><a href="https://huggingface.co/LoyalAI/Loyal-Puli-30B">Original weights, from Loyal</a></p>
 </header>
 
 <section>
 <div><h2>Against the original</h2>
 <p class="side">Both run Puli’s own weights with the same drafter. The original is Loyal’s <code>puli_mlx.py</code>. The two wrote the same 96 tokens in these runs.</p>
-<p class="side">M4 Pro, 16 GPU cores, 24 GB. Average of two runs each, on 22 December 2026, before the context grew from 8k to 128k.</p></div>
+<p class="side">M4 Pro, 16 GPU cores, 24 GB. Average of two alternating runs each, on 23 December 2026, with the 128k-context build.</p></div>
 <div>
 <h3>Writing the reply, tokens per second</h3>
 <div class="scroll"><table class="bars">
 <tr><th>prompt</th><th>time taken: <span class="us">puli-blood</span> of original (100%)</th><th class="n"></th><th class="n">puli-blood</th><th class="n">original</th></tr>
-<tr><td>77 tokens</td><td class="bar"><span class="track"><i style="width:84.5%"></i></span></td><td class="n us">1.18×</td><td class="n">34.9</td><td class="n dim">29.5</td></tr>
-<tr><td>1,019 tokens</td><td class="bar"><span class="track"><i style="width:79.1%"></i></span></td><td class="n us">1.26×</td><td class="n">30.1</td><td class="n dim">23.8</td></tr>
-<tr><td>3,969 tokens</td><td class="bar"><span class="track"><i style="width:60.3%"></i></span></td><td class="n us">1.66×</td><td class="n">27.7</td><td class="n dim">16.7</td></tr>
+<tr><td>77 tokens</td><td class="bar"><span class="track"><i style="width:79.9%"></i></span></td><td class="n us">1.25×</td><td class="n">34.3</td><td class="n dim">27.4</td></tr>
+<tr><td>1,019 tokens</td><td class="bar"><span class="track"><i style="width:78.3%"></i></span></td><td class="n us">1.28×</td><td class="n">27.9</td><td class="n dim">21.9</td></tr>
+<tr><td>3,969 tokens</td><td class="bar"><span class="track"><i style="width:62.6%"></i></span></td><td class="n us">1.60×</td><td class="n">24.0</td><td class="n dim">15.0</td></tr>
 </table></div>
 <h3>Reading the prompt, tokens per second</h3>
 <div class="scroll"><table class="bars">
 <tr><th>prompt</th><th>time taken: <span class="us">puli-blood</span> of original (100%)</th><th class="n"></th><th class="n">puli-blood</th><th class="n">original</th></tr>
-<tr><td>77 tokens</td><td class="bar"><span class="track"><i style="width:62.2%"></i></span></td><td class="n us">1.61×</td><td class="n">82</td><td class="n dim">51</td></tr>
-<tr><td>1,019 tokens</td><td class="bar"><span class="track"><i style="width:99%"></i></span></td><td class="n dim">same</td><td class="n">106</td><td class="n dim">105</td></tr>
-<tr><td>3,969 tokens</td><td class="bar"><span class="track"><i style="width:100%"></i></span></td><td class="n dim">same</td><td class="n">101</td><td class="n dim">101</td></tr>
+<tr><td>77 tokens</td><td class="bar"><span class="track"><i style="width:63.6%"></i></span></td><td class="n us">1.57×</td><td class="n">81</td><td class="n dim">52</td></tr>
+<tr><td>1,019 tokens</td><td class="bar"><span class="track"><i style="width:99.2%"></i></span></td><td class="n dim">same</td><td class="n">102</td><td class="n dim">101</td></tr>
+<tr><td>3,969 tokens</td><td class="bar"><span class="track"><i style="width:98%"></i></span></td><td class="n dim">same</td><td class="n">96</td><td class="n dim">94</td></tr>
 </table></div>
 <p class="dim" style="margin-top:24px">Without the drafter the original is a little faster: about 26 tokens per second against 24.</p>
 </div>
@@ -89,16 +89,16 @@ Same weights. Replies up to <mark>1.66× FASTER</mark> than the original code.<b
 <section>
 <div><h2>It reads once</h2>
 <p class="side">An assistant’s instructions and tools are long. Reading them the first time can take most of a minute, so puli-blood saves what it has read on disk.</p></div>
-<div><h3>Time to the first token, 3,740-token start</h3>
+<div><h3>Time to the first token, 3,745-token start</h3>
 <div class="scroll"><table>
 <tr><th></th><th class="n">wait</th></tr>
-<tr><td>first chat ever</td><td class="n dim">39.6 s</td></tr>
-<tr><td>a new chat</td><td class="n">0.38 s</td></tr>
+<tr><td>first chat ever</td><td class="n dim">40.8 s</td></tr>
+<tr><td>a new chat</td><td class="n">0.39 s</td></tr>
 <tr><td>next message</td><td class="n">0.38 s</td></tr>
-<tr><td>the app adds a tool mid-chat</td><td class="n">2.0 s</td></tr>
-<tr><td>a new chat, model not loaded</td><td class="n">3.1 s</td></tr>
+<tr><td>the app adds a tool mid-chat</td><td class="n">2.1 s</td></tr>
+<tr><td>a new chat, model not loaded</td><td class="n">3.5 s</td></tr>
 </table></div>
-<p class="dim" style="margin-top:24px">Measured on the same Mac through the server, with random numbers in place of the weights. The amount of work is the same.</p></div>
+<p class="dim" style="margin-top:24px">Measured on the same Mac through the server, with Puli’s weights.</p></div>
 </section>
 
 <section>
@@ -119,10 +119,10 @@ Same weights. Replies up to <mark>1.66× FASTER</mark> than the original code.<b
 <p class="side">The drafter is optional. It makes replies faster.</p></div>
 <div><div class="code"><pre tabindex="0"><code>curl -LO https://github.com/p4cs-974/puli-blood/releases/latest/download/puli-blood-macos-arm64.tar.gz
 tar xzf puli-blood-macos-arm64.tar.gz &amp;&amp; cd puli-blood
-hf download LoyalAI/Loyal-Puli-30B --local-dir models/Puli
-curl -LO https://github.com/p4cs-974/puli-blood/releases/latest/download/drafter.safetensors
+hf download p4cs-974/puli-blood --local-dir models/Puli
+mv models/Puli/drafter.safetensors .
 ./puli-blood serve</code></pre><button type="button">copy</button></div>
-<p style="margin-top:24px">Then point any OpenAI-compatible app at <code>http://127.0.0.1:8789/v1</code>, model <code>loyal-puli-30b</code>.</p>
+<p style="margin-top:24px">Then point any OpenAI-compatible app at <code>http://127.0.0.1:8789/v1</code>, model <code>loyal-puli-30b</code>. You can also download the weights straight from <a href="https://huggingface.co/LoyalAI/Loyal-Puli-30B">Loyal’s repository</a> and grab <code>drafter.safetensors</code> from the <a href="https://github.com/p4cs-974/puli-blood/releases/latest">GitHub release</a>.</p>
 <ul class="dim">
 <li>Prompts up to 7,500 tokens were tested for recall. Longer ones should work, but expect to wait: it reads about 100 new tokens per second.</li>
 <li>It reads text only, and ignores temperature.</li>
