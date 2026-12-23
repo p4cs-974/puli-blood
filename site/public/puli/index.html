@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>puli-blood: Loyal Puli 30B in Blood</title>
 <meta name="description" content="Run Loyal Puli 30B on a Mac with an engine written in Blood and Metal. Up to 1.66× faster replies than the original MLX code.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 32'%3E%3Cpath fill='%23cb3a43' d='M12 0C9 7 0 13 0 21a12 11 0 0 0 24 0C24 13 15 7 12 0z'/%3E%3C/svg%3E">
+<link rel="icon" href="/puli/icon.png">
 <style>
 :root { color-scheme: dark; --bg: #0c0c0c; --ink: #e9e7e3; --dim: #a09d98; --line: #34312e; --box: #171512; --red: #cb3a43; --red-text: #e9535d; }
 * { box-sizing: border-box; }
@@ -15,8 +15,9 @@ main { max-width: 1240px; margin: 0 auto; padding: clamp(48px, 9vw, 120px) clamp
 a { color: var(--red-text); text-underline-offset: 4px; text-decoration-thickness: 1px; }
 a:focus-visible, button:focus-visible, pre:focus-visible { outline: 2px solid var(--red-text); outline-offset: 3px; }
 p { margin: 0 0 1em; }
-.logo { display: flex; align-items: flex-end; gap: .14em; margin: 0 0 40px; color: var(--red); font: 400 clamp(52px, 9vw, 84px)/.9 Impact, "Haettenschweiler", "Arial Narrow Bold", sans-serif; letter-spacing: .01em; filter: url(#ink); }
-.logo svg { height: .86em; flex: none; }
+.logo { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .1em .24em; margin: 0 0 40px; color: var(--red); font: 400 clamp(52px, 9vw, 84px)/.9 Impact, "Haettenschweiler", "Arial Narrow Bold", sans-serif; letter-spacing: .01em; }
+.logo img { width: auto; height: 2em; margin-left: -.06em; }
+.logo span { filter: url(#ink); }
 .lead { font-size: clamp(16px, 1.6vw, 18px); max-width: 76ch; }
 mark { background: none; color: #0c0c0c; font-weight: 700; position: relative; isolation: isolate; padding: 0 .4ch; white-space: nowrap; }
 mark::before { content: ""; position: absolute; inset: .1em 0; background: var(--red); border-radius: 2px; z-index: -1; filter: url(#ink); }
@@ -54,7 +55,7 @@ footer { margin-top: clamp(64px, 9vw, 112px); padding-top: 24px; border-top: 1px
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="ink" x="-2%" y="-8%" width="104%" height="116%"><feTurbulence type="fractalNoise" baseFrequency=".09" numOctaves="2" seed="4"/><feDisplacementMap in="SourceGraphic" scale="4"/></filter></svg>
 <main>
 <header>
-<h1 class="logo"><svg viewBox="0 0 24 32" aria-hidden="true"><path fill="currentColor" d="M12 0C9 7 0 13 0 21a12 11 0 0 0 24 0C24 13 15 7 12 0z"/></svg>PULI BLOOD</h1>
+<h1 class="logo"><img src="/puli/puli.webp" width="560" height="493" alt=""><span>PULI BLOOD</span></h1>
 <p class="lead"><a href="https://loyal.ai/puli">Loyal Puli 30B</a> on your Mac, with an engine written in <a href="https://blood-lang.org">Blood</a> and Metal.<br>
 Same weights. Replies up to <mark>1.66× FASTER</mark> than the original code.<br>
 <mark>128K CONTEXT</mark>, thinking, tool calls, and a local server.</p>
@@ -130,7 +131,7 @@ curl -LO https://github.com/p4cs-974/puli-blood/releases/latest/download/drafter
 </section>
 
 <footer>
-<p>The engine’s code is MIT. The weights are under Loyal’s <a href="https://huggingface.co/LoyalAI/Loyal-Puli-30B/blob/main/LICENSE-NAL.txt">No Anthropic License v1.0</a>: read it before you use them. Among other things, it forbids connecting Puli to Anthropic’s products. Puli is built on Meta’s Muse Glimmer 1.5. The drafter is <a href="https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2">z-lab’s DFlash2</a>, reduced to 4 bits, under Apache 2.0.</p>
+<p>The engine’s code is MIT. The weights are under Loyal’s <a href="https://huggingface.co/LoyalAI/Loyal-Puli-30B/blob/main/LICENSE-NAL.txt">No Anthropic License v1.0</a>: read it before you use them. Among other things, it forbids connecting Puli to Anthropic’s products. Puli is built on Meta’s Muse Glimmer 1.5. The drafter is <a href="https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2">z-lab’s DFlash2</a>, reduced to 4 bits, under Apache 2.0. The dog is redrawn with Gemini from the one on Loyal’s page.</p>
 </footer>
 </main>
 <script>
