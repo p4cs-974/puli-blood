@@ -1,0 +1,269 @@
+namespace puli_blood
+
+@derive(Copy)
+pub struct TensorInfo {
+    pub file_offset: u64
+    pub nbytes: u64
+    pub is_i8: bool
+}
+
+pub struct SafetensorsFile {
+    pub fd: i32
+    pub tensors: Map<str, TensorInfo>
+}
+
+pub struct StError {
+    pub msg: str
+}
+
+fn read_u64_le(b: [u8]) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v = v | (b[i].to_u64() << (i * 8))
+    }
+    v
+}
+
+// Parse a safetensors header into a map of tensor_name -> TensorInfo.
+// Header format: {"name": {"dtype": "...", "shape": [...], "data_offsets": [start, end]}, ...}
+pub fn st_open(path: str) -> SafetensorsFile needs { Metal } fails { StError } {
+    let path_bytes = std.bytes.of_str(path)
+    let fd = Metal.file_open(path_bytes.view_of())
+    if fd < 0 {
+        fail StError { msg: "failed to open $path" }
+    }
+    let hdr_len_buf = std.bytes.Bytes.with_capacity(8)
+    for _ in 0..8 {
+        hdr_len_buf.push_byte(0)
+    }
+    let r0 = Metal.file_pread_bytes(fd, 0, mut hdr_len_buf.slice_mut(0, 8))
+    if r0 != 8 {
+        Metal.file_close(fd)
+        fail StError { msg: "failed to read header length from $path" }
+    }
+    let hdr_len = read_u64_le(hdr_len_buf.view_of())
+    let hdr_buf = std.bytes.Bytes.with_capacity(hdr_len)
+    for _ in 0..hdr_len {
+        hdr_buf.push_byte(0)
+    }
+    let r1 = Metal.file_pread_bytes(fd, 8, mut hdr_buf.slice_mut(0, hdr_len))
+    if r1.to_u64() != hdr_len {
+        Metal.file_close(fd)
+        fail StError { msg: "failed to read header json from $path" }
+    }
+    let data_base = 8 + hdr_len
+    let tensors = parse_st_header(hdr_buf.view_of(), data_base) catch {
+        StError { msg } => {
+            Metal.file_close(fd)
+            fail StError { msg: "$path: $msg" }
+        }
+    }
+    SafetensorsFile { fd: fd, tensors: move tensors }
+}
+
+pub fn st_close(st: SafetensorsFile) -> () needs { Metal } {
+    Metal.file_close(st.fd)
+}
+
+pub fn st_lookup(st: SafetensorsFile, name: str) -> TensorInfo fails { StError } {
+    let .Some(info) = st.tensors.lookup(name) else {
+        fail StError { msg: "missing tensor $name" }
+    }
+    info
+}
+
+pub fn st_read_into_buf(st: SafetensorsFile, name: str, buf: i64, buf_off: u64) -> u64 needs { Metal } fails { StError } {
+    let info = st_lookup(st, name)?
+    let n = Metal.file_pread_to_buf(st.fd, info.file_offset, buf, buf_off, info.nbytes)
+    if n < 0 {
+        fail StError { msg: "pread failed for $name" }
+    }
+    info.nbytes
+}
+
+// Minimal fast streaming JSON parser for safetensors top-level header object
+fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    let p = pos
+    while p < n {
+        let c = b[p]
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p += 1
+        } else {
+            return p
+        }
+    }
+    p
+}
+
+fn parse_json_str(b: [u8], pos: u64) -> (str, u64) fails { StError } {
+    let n = b.len()
+    let p = skip_ws(b, pos)
+    if p >= n || b[p] != 34 {
+        fail StError { msg: "expected '\"' at $p" }
+    }
+    p += 1
+    let start = p
+    while p < n && b[p] != 34 {
+        if b[p] == 92 {
+            p += 2
+        } else {
+            p += 1
+        }
+    }
+    if p >= n {
+        fail StError { msg: "unterminated string" }
+    }
+    let s = std.text.from_utf8_slice(b[start..p]) catch {
+        std.Malformed { .. } => fail StError { msg: "bad utf8 in header" }
+    }
+    (s, p + 1)
+}
+
+fn parse_json_u64(b: [u8], pos: u64) -> (u64, u64) fails { StError } {
+    let n = b.len()
+    let p = skip_ws(b, pos)
+    let v: u64 = 0
+    let any = false
+    while p < n && b[p] >= 48 && b[p] <= 57 {
+        v = v * 10 + (b[p] - 48).to_u64()
+        p += 1
+        any = true
+    }
+    if !any {
+        fail StError { msg: "expected u64 at $p" }
+    }
+    (v, p)
+}
+
+fn skip_json_value(b: [u8], pos: u64) -> u64 fails { StError } {
+    let n = b.len()
+    let p = skip_ws(b, pos)
+    if p >= n {
+        fail StError { msg: "unexpected eof" }
+    }
+    let c = b[p]
+    if c == 34 {
+        let (_, np) = parse_json_str(b, p)?
+        return np
+    }
+    if c == 123 || c == 91 {
+        let depth: u64 = 1
+        p += 1
+        while p < n && depth > 0 {
+            let ch = b[p]
+            if ch == 34 {
+                let (_, np) = parse_json_str(b, p)?
+                p = np
+            } else if ch == 123 || ch == 91 {
+                depth += 1
+                p += 1
+            } else if ch == 125 || ch == 93 {
+                depth -= 1
+                p += 1
+            } else {
+                p += 1
+            }
+        }
+        return p
+    }
+    while p < n {
+        let ch = b[p]
+        if ch == 44 || ch == 125 || ch == 93 || ch == 32 || ch == 10 || ch == 13 || ch == 9 {
+            return p
+        }
+        p += 1
+    }
+    p
+}
+
+fn parse_tensor_obj(b: [u8], pos: u64, data_base: u64) -> (TensorInfo, u64) fails { StError } {
+    let p = skip_ws(b, pos)
+    if p >= b.len() || b[p] != 123 {
+        fail StError { msg: "expected '{' for tensor entry" }
+    }
+    p += 1
+    let is_i8 = false
+    let d_start: u64 = 0
+    let d_end: u64 = 0
+    while true {
+        p = skip_ws(b, p)
+        if p < b.len() && b[p] == 125 {
+            p += 1
+            break
+        }
+        let (key, p1) = parse_json_str(b, p)?
+        p = skip_ws(b, p1)
+        if p >= b.len() || b[p] != 58 {
+            fail StError { msg: "expected ':' in tensor entry" }
+        }
+        p += 1
+        if key == "dtype" {
+            let (dt, p2) = parse_json_str(b, p)?
+            if dt == "I8" {
+                is_i8 = true
+            }
+            p = p2
+        } else if key == "data_offsets" {
+            p = skip_ws(b, p)
+            if p >= b.len() || b[p] != 91 {
+                fail StError { msg: "expected '[' for data_offsets" }
+            }
+            p += 1
+            let (s0, p2) = parse_json_u64(b, p)?
+            p = skip_ws(b, p2)
+            if p >= b.len() || b[p] != 44 {
+                fail StError { msg: "expected ',' in data_offsets" }
+            }
+            p += 1
+            let (s1, p3) = parse_json_u64(b, p)?
+            p = skip_ws(b, p3)
+            if p >= b.len() || b[p] != 93 {
+                fail StError { msg: "expected ']' in data_offsets" }
+            }
+            p += 1
+            d_start = s0
+            d_end = s1
+        } else {
+            p = skip_json_value(b, p)?
+        }
+        p = skip_ws(b, p)
+        if p < b.len() && b[p] == 44 {
+            p += 1
+        }
+    }
+    (TensorInfo { file_offset: data_base + d_start, nbytes: d_end - d_start, is_i8: is_i8 }, p)
+}
+
+fn parse_st_header(b: [u8], data_base: u64) -> Map<str, TensorInfo> fails { StError } {
+    let out: Map<str, TensorInfo> = Map.new()
+    let p = skip_ws(b, 0)
+    if p >= b.len() || b[p] != 123 {
+        fail StError { msg: "expected '{' at start of header" }
+    }
+    p += 1
+    while true {
+        p = skip_ws(b, p)
+        if p < b.len() && b[p] == 125 {
+            break
+        }
+        let (tname, p1) = parse_json_str(b, p)?
+        p = skip_ws(b, p1)
+        if p >= b.len() || b[p] != 58 {
+            fail StError { msg: "expected ':' after tensor name" }
+        }
+        p += 1
+        if tname == "__metadata__" {
+            p = skip_json_value(b, p)?
+        } else {
+            let (info, p2) = parse_tensor_obj(b, p, data_base)?
+            out.insert(move tname, info)
+            p = p2
+        }
+        p = skip_ws(b, p)
+        if p < b.len() && b[p] == 44 {
+            p += 1
+        }
+    }
+    out
+}

@@ -1,0 +1,608 @@
+namespace puli_blood
+
+// OpenAI chat requests as Puli's prompt text, and Puli's replies as OpenAI deltas. The text is that of the model's chat_template.jinja,
+// except that functions a conversation gains later are listed where they appeared: the text before them, and its cache, stay the same.
+
+struct Call {
+    id: str,
+    name: str,
+    body: str, // the <atem:function_calls> block
+}
+
+struct Message {
+    role: str,
+    text: str,
+    thinking: str,
+    calls: Vec<Call>,
+    name: str,
+    call_id: str,
+}
+
+struct Tool {
+    name: str,
+    line: str, // its JSON, as the prompt shows it
+    at: u64, // how many messages there were when it appeared, 0 for the start
+}
+
+struct Conversation {
+    start: str,
+    tools: Vec<Tool>,
+}
+
+struct ChatRequest {
+    messages: Vec<Message>,
+    tools: Vec<Tool>,
+    strength: str,
+    limit: u64, // 0 when the request sets none
+    stream: bool,
+}
+
+struct Prompt {
+    head: str, // the system block
+    rest: str,
+}
+
+const TOOL_GUIDE: str = "In this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$$FUNCTION_NAME\">\n<atem:parameter name=\"$$PARAMETER_NAME\">$$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n"
+const TOOL_EXAMPLE: str = "\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+
+// `s` as a JSON string, the way Python's json.dumps(ensure_ascii=False) writes it.
+fn push_quoted(mut out: std.bytes.Bytes, s: str) -> () {
+    let hex = "0123456789abcdef"
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 || b == 92 {
+            out.push_byte(92)
+            out.push_byte(b)
+        } else if b >= 32 {
+            out.push_byte(b)
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte(b.to_u64() / 16))
+            out.push_byte(hex.byte(b.to_u64() % 16))
+        }
+    }
+    out.push_byte(34)
+}
+
+pub fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    push_quoted(mut out, s)
+    out.into_str_lossy()
+}
+
+// A JSON value with Python's ", " and ": " separators.
+fn push_spaced(mut out: std.bytes.Bytes, value: std.json.Cursor) -> () fails { std.json.Bad } {
+    let first = true
+    let c = value
+    match c.kind()? {
+        .Object => {
+            out.push_byte(123)
+            while c.next_field()? is .Some(f) {
+                if !first {
+                    out.push_str(", ")
+                }
+                first = false
+                push_quoted(mut out, f.key_str()?)
+                out.push_str(": ")
+                push_spaced(mut out, f.value)?
+            }
+            out.push_byte(125)
+        }
+        .Array => {
+            out.push_byte(91)
+            while c.next_elem()? is .Some(e) {
+                if !first {
+                    out.push_str(", ")
+                }
+                first = false
+                push_spaced(mut out, e)?
+            }
+            out.push_byte(93)
+        }
+        .Str => push_quoted(mut out, c.as_str()?)
+        _ => out.push_bytes(c.raw()?)
+    }
+}
+
+fn spaced(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    push_spaced(mut out, value)?
+    out.into_str_lossy()
+}
+
+// The text of a message's content: a string, or a list of parts.
+fn content_text(message: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(content) = message.opt_field("content")? else {
+        return ""
+    }
+    if content.kind()? == .Str {
+        return content.as_str()?
+    }
+    let out = ""
+    let parts = content
+    while parts.next_elem()? is .Some(part) {
+        let kind = part.str_or("type", "")?
+        if kind == "text" {
+            out.push(part.str_or("text", "")?)
+        } else if kind.starts_with("image") {
+            out.push("[image]") // the engine reads text only
+        }
+    }
+    out
+}
+
+fn call_body(name: str, arguments: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = "<atem:function_calls>\n<atem:invoke name=\"$name\">\n"
+    let args = arguments
+    while args.next_field()? is .Some(f) {
+        let text = if f.value.kind()? == .Str { f.value.as_str()? } else { spaced(f.value)? }
+        out.push("<atem:parameter name=\"${f.key_str()?}\">$text</atem:parameter>\n")
+    }
+    out.push("</atem:invoke>\n</atem:function_calls>")
+    out
+}
+
+fn read_call(c: std.json.Cursor) -> Call fails { std.json.Bad } {
+    let function = c.field("function")?
+    let name = function.str_or("name", "")?
+    let body = if function.opt_field("arguments")? is .Some(a) {
+        if a.kind()? == .Str {
+            let text = a.as_str()?
+            call_body(name, std.json.Cursor.new(if text.trim().is_empty() { "{}" } else { text }))?
+        } else {
+            call_body(name, a)?
+        }
+    } else {
+        call_body(name, std.json.Cursor.new("{}"))?
+    }
+    Call { id: c.str_or("id", "")?, name: move name, body: move body }
+}
+
+fn read_tool(c: std.json.Cursor) -> Tool fails { std.json.Bad } {
+    let function = (c.opt_field("function")?) ?? c
+    let name = function.str_or("name", "")?
+    let about = if function.opt_field("description")? is .Some(d) { spaced(d)? } else { "null" }
+    let parameters = if function.opt_field("parameters")? is .Some(p) { spaced(p)? } else { "null" }
+    Tool { line: "{\"name\": ${quoted(name)}, \"description\": $about, \"parameters\": $parameters}", name: move name, at: 0 }
+}
+
+pub fn read_request(body: str) -> ChatRequest fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let messages: Vec<Message> = []
+    let list = root.field("messages")?
+    while list.next_elem()? is .Some(m) {
+        let calls: Vec<Call> = []
+        if m.opt_field("tool_calls")? is .Some(found) {
+            let each = found
+            while each.next_elem()? is .Some(c) {
+                calls.push(read_call(c)?)
+            }
+        }
+        let role = m.str_or("role", "")?
+        messages.push(Message {
+            role: if role == "developer" { "system" } else { role },
+            text: content_text(m)?,
+            thinking: (m.opt_str("reasoning_content")?) ?? "",
+            calls: move calls,
+            name: (m.opt_str("name")?) ?? "",
+            call_id: (m.opt_str("tool_call_id")?) ?? "",
+        })
+    }
+    let tools: Vec<Tool> = []
+    if root.opt_field("tools")? is .Some(found) {
+        let each = found
+        while each.next_elem()? is .Some(t) {
+            tools.push(read_tool(t)?)
+        }
+    }
+    let wanted = (root.opt_str("reasoning_effort")?) ?? ""
+    if root.opt_field("chat_template_kwargs")? is .Some(k) {
+        wanted = (k.opt_str("reasoning_strength")?) ?? wanted
+    }
+    let known = wanted == "medium" || wanted == "high" || wanted == "xhigh"
+    ChatRequest {
+        messages: move messages,
+        tools: move tools,
+        strength: if known { wanted } else { "low" },
+        limit: (root.opt_u64("max_completion_tokens")?) ?? ((root.opt_u64("max_tokens")?) ?? 0),
+        stream: (root.opt_bool("stream")?) ?? false,
+    }
+}
+
+// Mark the functions this conversation gained after its start. Conversations are told apart by their system text and first user message.
+pub fn place_tools(mut known: Vec<Conversation>, mut request: ChatRequest) -> () {
+    let start = ""
+    for m in request.messages {
+        if m.role == "system" || m.role == "user" {
+            start.push(m.text)
+            start.push("\n")
+        }
+        if m.role == "user" {
+            break
+        }
+    }
+    let found = known.len()
+    for i in 0..known.len() {
+        if known[i].start == start {
+            found = i
+        }
+    }
+    let tools: Vec<Tool> = []
+    if found < known.len() {
+        for old in known[found].tools {
+            for t in request.tools {
+                if t.line == old.line {
+                    tools.push(old.clone())
+                    break
+                }
+            }
+        }
+        if tools.len() != known[found].tools.len() {
+            tools.clear() // one is gone or changed: list them all at the start again
+        }
+    }
+    let at = if tools.is_empty() { 0 } else { request.messages.len() }
+    for t in request.tools {
+        let seen = false
+        for old in tools {
+            if old.line == t.line {
+                seen = true
+            }
+        }
+        if !seen {
+            tools.push(Tool { name: t.name.clone(), line: t.line.clone(), at })
+        }
+    }
+    let entry = Conversation { start: move start, tools: tools.clone() }
+    if found < known.len() {
+        known[found] = move entry
+    } else {
+        if known.len() == 64 {
+            known.clear()
+        }
+        known.push(move entry)
+    }
+    request.tools = move tools
+}
+
+// The part of a function's name before the first dot, for each function up to message `at`.
+fn namespaces(tools: Vec<Tool>, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tools {
+        let space = t.name.split(".")[0].clone()
+        if t.at <= at && !out.contains(space) {
+            out.push(move space)
+        }
+    }
+    out
+}
+
+fn recipients(tools: Vec<Tool>, at: u64) -> str {
+    let out = "\n\n# Valid recipients: \"self\", "
+    for space in namespaces(tools, at) {
+        out.push("\"$space.*\", ")
+    }
+    out.push("\"user\".<|eot|>")
+    out
+}
+
+fn system_block(request: ChatRequest, today: str) -> str {
+    let out = "<|begin_of_text|><|start|>system<|message|>"
+    let strength = "Reasoning strength: ${request.strength}."
+    if !request.messages.is_empty() && request.messages[0].role == "system" {
+        let text = request.messages[0].text.replace("Reasoning effort", "Reasoning strength").replace("Reasoning Effort", "Reasoning Strength").replace("reasoning effort", "reasoning strength").replace("REASONING EFFORT", "REASONING STRENGTH")
+        out.push(text)
+        if !std.text.ascii_lower_str(text).contains("reasoning strength") {
+            out.push("\n\n$strength")
+        }
+    } else {
+        out.push("You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: $today.\n\n$strength")
+    }
+    if !request.tools.is_empty() {
+        out.push("\n\n")
+        out.push(TOOL_GUIDE)
+        for space in namespaces(request.tools, 0) {
+            out.push("{\"name\": ${quoted(space)}, \"description\": \"\"}\n")
+        }
+        out.push("// Function schemas")
+        for t in request.tools {
+            if t.at == 0 {
+                out.push("\n${t.line}")
+            }
+        }
+        out.push(TOOL_EXAMPLE)
+    }
+    out.push(recipients(request.tools, 0))
+    out
+}
+
+fn push_new_tools(mut out: str, tools: Vec<Tool>, from: u64, to: u64) -> () {
+    let any = false
+    for t in tools {
+        if t.at >= from && t.at <= to {
+            if !any {
+                out.push("<|start|>system<|message|>More functions are available from now on:")
+                any = true
+            }
+            out.push("\n${t.line}")
+        }
+    }
+    if any {
+        out.push(recipients(tools, to))
+    }
+}
+
+pub fn render(request: ChatRequest, today: str) -> Prompt {
+    let out = ""
+    let messages = request.messages.view_of()
+    let skip: u64 = if messages.len > 0 && messages[0].role == "system" { 1 } else { 0 }
+    for i in skip..messages.len {
+        if i > 0 {
+            push_new_tools(mut out, request.tools, i, i)
+        }
+        let m = messages[i]
+        if m.role == "system" || m.role == "user" {
+            out.push("<|start|>${m.role}<|message|>${m.text}<|eot|>")
+        } else if m.role == "tool" {
+            let name = if m.name.is_empty() { m.call_id.clone() } else { m.name.clone() }
+            if m.name.is_empty() {
+                for other in messages {
+                    for c in other.calls {
+                        if c.id == m.call_id {
+                            name = c.name.clone()
+                        }
+                    }
+                }
+            }
+            out.push("<|start|>tool $name<|message|><tool_output name=\"$name\">\n${m.text}\n</tool_output><|eot|>")
+        } else if m.role == "assistant" {
+            if !m.thinking.is_empty() {
+                out.push("<|start|>assistant to=self<|message|>${m.thinking}<|eom|>")
+            }
+            // Text that comes with calls is a message of its own, as the model wrote it.
+            if !m.text.is_empty() || m.calls.is_empty() {
+                out.push("<|start|>assistant to=user<|message|>${m.text}")
+                out.push(if m.calls.is_empty() { "<|eot|>" } else { "<|eom|>" })
+            }
+            for j in 0..m.calls.len() {
+                let more = j + 1 < m.calls.len() || (i + 1 < messages.len && messages[i + 1].role == "assistant")
+                out.push("<|start|>assistant to=${m.calls[j].name}<|message|>${m.calls[j].body}")
+                out.push(if more { "<|eom|>" } else { "<|eot|>" })
+            }
+        }
+    }
+    push_new_tools(mut out, request.tools, std.num.max(messages.len, 1), std.u64.MAX)
+    out.push("<|start|>assistant")
+    Prompt { head: system_block(request, today), rest: move out }
+}
+
+// ---- replies ----
+
+pub struct Delta {
+    kind: str, // the field of the delta: reasoning_content, content or tool_calls
+    json: str, // its value
+}
+
+// A reply is a series of messages ' to=NAME<|message|>TEXT<|eom|>', NAME being self (thinking), user or a function.
+pub struct Reply {
+    body: std.bytes.Bytes, // not sent yet: the header, a half character, or a whole call
+    to: str,
+    in_body: bool,
+    calls: u64,
+}
+
+pub fn Reply.new() -> Reply {
+    Reply { body: std.bytes.Bytes.new(), to: "", in_body: false, calls: 0 }
+}
+
+pub fn feed(mut r: Reply, tok: Tokenizer, token: u32, request: str, mut out: Vec<Delta>) -> () {
+    if token == MESSAGE_TOKEN && !r.in_body {
+        let head = std.mem.take(mut r.body).into_str_lossy()
+        r.to = "user"
+        if head.contains("to=") {
+            r.to = head.split("to=")[1].trim()
+        }
+        r.in_body = true
+    } else if token == EOM || token == EOT || token == END_OF_TEXT || token == START {
+        if r.in_body && (r.to == "self" || r.to == "user") {
+            push_text(mut r, true, mut out)
+        } else if r.in_body {
+            let text = std.mem.take(mut r.body).into_str_lossy()
+            push_calls(mut r, text, request, mut out)
+        }
+        r.body.clear()
+        r.in_body = false
+    } else {
+        r.body.push_bytes(piece_of(tok, token))
+        if r.in_body && (r.to == "self" || r.to == "user") {
+            push_text(mut r, false, mut out)
+        }
+    }
+}
+
+// Send the text that has arrived, up to a character whose last bytes are still missing.
+pub fn push_text(mut r: Reply, all: bool, mut out: Vec<Delta>) -> () {
+    let whole = if all { r.body.len() } else { whole_chars(r.body.view_of()) }
+    if whole == 0 {
+        return
+    }
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(r.body.view_of()[0..whole])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(r.body.view_of()[whole..r.body.len()])
+    r.body = move rest
+    out.push(Delta { kind: if r.to == "self" { "reasoning_content" } else { "content" }, json: quoted(text.into_str_lossy()) })
+}
+
+fn whole_chars(b: [u8]) -> u64 {
+    for back in 1..=std.num.min(b.len, 3) {
+        let c = b[b.len - back]
+        if c >= 192 {
+            let size: u64 = if c >= 240 { 4 } else if c >= 224 { 3 } else { 2 }
+            return if size > back { b.len - back } else { b.len }
+        }
+        if c < 128 {
+            return b.len
+        }
+    }
+    b.len
+}
+
+// The text between `open` and `close` from `at` on, and where it ends.
+struct Piece {
+    text: str,
+    end: u64,
+}
+
+fn between(text: str, at: u64, open: str, close: str) -> Option<Piece> {
+    let from = text.find_from(open, at) catch {
+        NotFound => return .None
+    }
+    let to = text.find_from(close, from + open.len()) catch {
+        NotFound => return .None
+    }
+    .Some(Piece { text: text[from + open.len()..to].clone(), end: to + close.len() })
+}
+
+fn push_calls(mut r: Reply, text: str, request: str, mut out: Vec<Delta>) -> () {
+    let at: u64 = 0
+    while between(text, at, "<atem:invoke name=\"", "</atem:invoke>") is .Some(invoke) {
+        at = invoke.end
+        let name_end = invoke.text.find("\">") catch {
+            NotFound => continue
+        }
+        let name = invoke.text[0..name_end].clone()
+        let args = "{"
+        let look = name_end
+        while between(invoke.text, look, "<atem:parameter name=\"", "</atem:parameter>") is .Some(p) {
+            look = p.end
+            let key_end = p.text.find("\">") catch {
+                NotFound => continue
+            }
+            let key = p.text[0..key_end].clone()
+            let value = p.text[key_end + 2..p.text.len()].clone()
+            if args.len() > 1 {
+                args.push(", ")
+            }
+            args.push("${quoted(key)}: ${typed(value, request, name, key)}")
+        }
+        args.push("}")
+        let id = text_hash("${r.calls}$text$request")
+        out.push(Delta { kind: "tool_calls", json: "[{\"index\": ${r.calls}, \"id\": \"call_$id\", \"type\": \"function\", \"function\": {\"name\": ${quoted(name)}, \"arguments\": ${quoted(args)}}}]" })
+        r.calls += 1
+    }
+}
+
+// FNV-1a. The request holds the whole conversation, so its calls get different ids.
+@overflow(wrap)
+fn text_hash(text: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211
+    }
+    h
+}
+
+// A parameter's text as JSON of the type its schema names. Text that is not of that type stays a string, so the function can report it.
+fn typed(value: str, request: str, tool: str, key: str) -> str {
+    try {
+        if takes_text(request, tool, key)? {
+            quoted(value)
+        } else {
+            let c = std.json.Cursor.new(value)
+            let out = spaced(c)?
+            if std.json.Cursor.new(value).raw()?.len == value.trim().len() { out } else { quoted(value) }
+        }
+    } catch {
+        std.json.Bad { .. } => quoted(value)
+    }
+}
+
+fn takes_text(request: str, tool: str, key: str) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(request)
+    let .Some(tools) = root.opt_field("tools")? else {
+        return true
+    }
+    let each = tools
+    while each.next_elem()? is .Some(t) {
+        let f = (t.opt_field("function")?) ?? t
+        if f.str_or("name", "")? == tool {
+            let .Some(parameters) = f.opt_field("parameters")? else {
+                return true
+            }
+            let .Some(properties) = parameters.opt_field("properties")? else {
+                return true
+            }
+            let .Some(schema) = properties.opt_field(key)? else {
+                return true
+            }
+            if schema.opt_field("type")? is .Some(kind) {
+                return names_text(kind)?
+            }
+            if schema.opt_field("anyOf")? is .Some(options) {
+                return any_text(options)?
+            }
+            if schema.opt_field("oneOf")? is .Some(options) {
+                return any_text(options)?
+            }
+            return true
+        }
+    }
+    true
+}
+
+fn any_text(options: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let each = options
+    while each.next_elem()? is .Some(o) {
+        if o.opt_field("type")? is .Some(kind) {
+            if names_text(kind)? {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// `kind` is a type's name or a list of names.
+fn names_text(kind: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if kind.kind()? == .Str {
+        return kind.as_str()? == "string"
+    }
+    let each = kind
+    while each.next_elem()? is .Some(k) {
+        if k.as_str()? == "string" {
+            return true
+        }
+    }
+    false
+}
+
+// Whether the reply ends in 8 or more exact copies of one piece, 400 tokens or more in all. Greedy decoding never leaves such a loop.
+pub fn looping(out: Vec<u32>) -> bool {
+    for p in 1..=128 {
+        let n = std.num.max(400, 8 * p)
+        if out.len() >= n {
+            let same = true
+            let i = out.len() - n
+            while same && i + p < out.len() {
+                same = out[i] == out[i + p]
+                i += 1
+            }
+            if same {
+                return true
+            }
+        }
+    }
+    false
+}

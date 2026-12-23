@@ -1,0 +1,178 @@
+namespace puli_blood
+
+fn parse_token_list(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let parts = s.split(",")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            let v = std.num.parse_u64(t) catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0
+            }
+            out.push(v.to_u32())
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "serve" {
+            return serve(args.slice(1, args.len()))
+        }
+        if args.len() > 1 && args[0] == "prompt" {
+            return show_prompt(args[1])
+        }
+    }
+    provide { std.sys.Host, Metal } {
+        run()
+    }
+}
+
+fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, Metal } {
+    let args = std.os.args()
+    let model_dir = if args.len() > 0 { args[0] } else { "../Puli" }
+    let metal_path = if args.len() > 1 { args[1] } else { "kernels/puli.metal" }
+    let tokens_arg = if args.len() > 2 { args[2] } else { "200000" }
+    let max_new: u64 = if args.len() > 3 {
+        std.num.parse_u64(args[3]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => 64
+        }
+    } else {
+        64
+    }
+
+    // Prefill chunk size, 1..MAX_CHUNK. Smaller chunks give the same tokens and time the small-batch kernels.
+    let chunk_arg: u64 = if args.len() > 4 {
+        std.num.parse_u64(args[4]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0
+        }
+    } else {
+        MAX_CHUNK.to_u64()
+    }
+    if chunk_arg == 0 || chunk_arg > MAX_CHUNK.to_u64() {
+        std.sys.Stdio.eprintln("chunk size must be 1..$MAX_CHUNK")
+        return 1
+    }
+
+    let ctx = Metal.init()
+    if ctx == 0 {
+        std.sys.Stdio.eprintln("Failed to init Metal")
+        return 1
+    }
+
+    let name_buf = std.bytes.Bytes.with_capacity(128)
+    for _ in 0..128 {
+        name_buf.push_byte(0)
+    }
+    let n = Metal.device_name(ctx, mut name_buf.slice_mut(0, 128))
+    let gpu = std.text.from_utf8_slice(name_buf.view_of()[0..n]) catch {
+        std.Malformed { .. } => "unknown"
+    }
+    std.sys.Stdio.eprintln("[puli-blood] GPU: $gpu")
+    std.sys.Stdio.eprintln("Powered by Loyal Puli 30B by Loyal (https://loyal.ai)") // required by LICENSE-NAL.txt, section 10
+
+    let model = try {
+        load_model(ctx, model_dir, metal_path)?
+    } catch {
+        StError { msg } => {
+            std.sys.Stdio.eprintln("Load error: $msg")
+            return 1
+        }
+    }
+
+    // PULI_DRAFTER: path of a drafter written by convert_drafter.py
+    let drafter: Option<Drafter> = if std.sys.Env.var("PULI_DRAFTER") is .Some(path) {
+        try {
+            .Some(load_drafter(ctx, path)?)
+        } catch {
+            StError { msg } => {
+                std.sys.Stdio.eprintln("Drafter load error: $msg")
+                return 1
+            }
+        }
+    } else {
+        .None
+    }
+    Metal.make_resident(ctx)
+
+    // PULI_CACHE: folder for saved prompt starts
+    let cache = open_cache(std.sys.Env.var("PULI_CACHE") ?? "", model_dir)
+    let session = tokens_arg == "-"
+    let input = std.bytes.Bytes.new()
+    if session {
+        // One prompt per line, as MAX_NEW:MARK:TOKENS, and one reply per line, as REUSED:TOKENS, until the input ends.
+        loop {
+            let line = read_line(mut input) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => .None
+            }
+            let .Some(text) = line else {
+                save_cache(cache, model, drafter, cache.tokens.len())
+                return 0
+            }
+            if text.is_empty() {
+                continue // a cancel that came after the reply had ended
+            }
+            let parts = text.split(":")
+            if parts.len() != 3 {
+                std.sys.Stdio.eprintln("expected MAX_NEW:MARK:TOKENS")
+                return 1
+            }
+            let limit = std.num.parse_u64(parts[0]) ?? 0
+            let mark = std.num.parse_u64(parts[1]) ?? 0
+            if !reply(mut model, drafter, mut cache, session, mut input, parts[2], limit, mark, chunk_arg) {
+                return 1
+            }
+        }
+    }
+    let text = if tokens_arg.starts_with("@") {
+        let fpath = tokens_arg[1..tokens_arg.len()].clone()
+        std.sys.Fs.read_text(fpath) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("Failed to read token file $fpath")
+                return 1
+            }
+        }
+    } else {
+        tokens_arg
+    }
+    if reply(mut model, drafter, mut cache, session, mut input, text, max_new, 0, chunk_arg) { 0 } else { 1 }
+}
+
+// The next line of stdin, or None at its end. `input` keeps what was read past it.
+fn read_line(mut input: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let seen: u64 = 0
+    loop {
+        while seen < input.len() {
+            if input.view_of()[seen] == 10 {
+                let line = std.text.from_utf8_slice(input.view_of()[0..seen])?
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(input.view_of()[seen + 1..input.len()])
+                input = rest
+                return .Some(line)
+            }
+            seen += 1
+        }
+        if std.sys.Stdio.read_in(mut input)? == 0 {
+            return .None
+        }
+    }
+}
+
+// Answer one prompt on stdout. A prompt that does not fit gets an empty line. False when stdout is closed.
+fn reply(mut model: PuliModel, drafter: Option<Drafter>, mut cache: Cache, session: bool, mut input: std.bytes.Bytes, text: str, max_new: u64, mark: u64, chunk: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, Metal } {
+    let prompt = parse_token_list(text)
+    let room = (FULL_CAP - BLOCK).to_u64()
+    try {
+        if prompt.is_empty() || prompt.len() >= room || max_new == 0 {
+            std.sys.Stdio.eprintln("a prompt must have 1..${room - 1} tokens, and the reply at least 1")
+            std.sys.Stdio.write_out(std.bytes.of_str("\n").view_of())?
+        } else {
+            generate(mut model, drafter, mut cache, session, mut input, prompt.view_of(), std.num.min(max_new, room - prompt.len()), mark, chunk)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

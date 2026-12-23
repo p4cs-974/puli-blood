@@ -1,0 +1,338 @@
+namespace puli_blood
+
+// z-lab's DFlash2 drafter: 5 layers that see Puli's hidden states after layers 1, 13, 25, 37 and 49 and guess the next
+// GUESSES tokens at once. Weights come from convert_drafter.py. It never changes the output: Puli checks every guess.
+
+pub const GUESSES: u32 = 3
+pub const BLOCK: u32 = 4 // the last real token and GUESSES masks
+const DRAFT_LAYERS: u64 = 5
+pub const DRAFT_KV: u32 = 1024 // 8 heads of 128
+const CONV_DIM: u32 = 1664 // 2 sides * 2 offsets * 416 groups
+const RANK: u32 = 256
+pub const DRAFT_CAP: u32 = 8192 // a ring: after going back further than this, guesses are worse for a while but the output is the same
+const MASK_TOKEN: u32 = 201818
+
+@derive(Copy)
+struct DraftPipes {
+    cast_half: i32
+    swiglu: i32
+    conv_in: i32
+    conv_out_add: i32
+    q_norm_rope: i32
+    kv_write: i32
+    attn_segment: i32
+    topk: i32
+    select: i32
+}
+
+@derive(Copy)
+struct DraftLayer {
+    in_norm: i64
+    post_norm: i64
+    q_norm: i64
+    k_norm: i64
+    attn_base: i64
+    mlp_base: i64
+    attn_kernel: QuantWeight
+    mlp_kernel: QuantWeight
+    q: QuantWeight
+    k: QuantWeight
+    v: QuantWeight
+    o: QuantWeight
+    gate: QuantWeight
+    up: QuantWeight
+    down: QuantWeight
+    k_cache: i64 // half[DRAFT_CAP, 8, 128]; the block's own keys sit after the context's and are overwritten by it
+    v_cache: i64
+}
+
+pub struct Drafter {
+    pipes: DraftPipes
+    pub layers: Vec<DraftLayer>
+    fc: QuantWeight
+    ctx_norm: i64
+    out_norm: i64
+    select_proj: QuantWeight
+    pred: i64
+    succ: i64
+    pub taps: i64 // half[MAX_CHUNK, TAP_LAYERS * D]
+    ids: i64      // uint32[BLOCK]
+    x: i64        // float[BLOCK, D]
+    ctx_f32: i64  // float[MAX_CHUNK, D]
+    ctx_f16: i64  // half[MAX_CHUNK, D]
+    fc_out: i64   // float[MAX_CHUNK, D]
+    norm: i64     // float[BLOCK, D]
+    in_f16: i64   // half[BLOCK, FF]
+    dyn_k: i64      // float[BLOCK, CONV_DIM]
+    q_f32: i64
+    q_f16: i64
+    k_f32: i64    // float[MAX_CHUNK, DRAFT_KV]
+    v_f32: i64
+    out: i64      // float[BLOCK, D]
+    ff_g: i64
+    ff_u: i64
+    rot: i64
+    logits: i64   // float[GUESSES, VOCAB]
+    cand: i64
+    score: i64
+    hidden: i64   // float[GUESSES + 1, RANK]
+}
+
+fn load_plain(ctx: i64, f: SafetensorsFile, name: str) -> i64 needs { Metal } fails { StError } {
+    let b = Metal.buf_new(ctx, st_lookup(f, name)?.nbytes)
+    let _ = st_read_into_buf(f, name, b, 0)?
+    b
+}
+
+fn load_draft_linear(ctx: i64, f: SafetensorsFile, name: str, m: u32, k: u32) -> QuantWeight needs { Metal } fails { StError } {
+    if st_lookup(f, "$name.q")?.nbytes != m.to_u64() * k.to_u64() / 2 {
+        fail StError { msg: "$name has an unexpected size" }
+    }
+    QuantWeight { m: m, k: k, is_i8: false, q: load_plain(ctx, f, "$name.q")?, s: load_plain(ctx, f, "$name.s")?, d: 0 }
+}
+
+pub fn load_drafter(ctx: i64, path: str) -> Drafter needs { Metal } fails { StError } {
+    let f = st_open(path)?
+    defer st_close(f)
+    let layers: Vec<DraftLayer> = Vec.with_capacity(DRAFT_LAYERS)
+    for i in 0..DRAFT_LAYERS {
+        let l = "layers.$i"
+        let kv_bytes = (DRAFT_CAP * DRAFT_KV).to_u64() * 2
+        layers.push(DraftLayer {
+            in_norm: load_plain(ctx, f, "$l.input_layernorm")?,
+            post_norm: load_plain(ctx, f, "$l.post_attention_layernorm")?,
+            q_norm: load_plain(ctx, f, "$l.self_attn.q_norm")?,
+            k_norm: load_plain(ctx, f, "$l.self_attn.k_norm")?,
+            attn_base: load_plain(ctx, f, "$l.attention_conv.base_kernel")?,
+            mlp_base: load_plain(ctx, f, "$l.mlp_conv.base_kernel")?,
+            attn_kernel: load_draft_linear(ctx, f, "$l.attention_conv.kernel_projection", CONV_DIM, D)?,
+            mlp_kernel: load_draft_linear(ctx, f, "$l.mlp_conv.kernel_projection", CONV_DIM, D)?,
+            q: load_draft_linear(ctx, f, "$l.self_attn.q_proj", Q_DIM, D)?,
+            k: load_draft_linear(ctx, f, "$l.self_attn.k_proj", DRAFT_KV, D)?,
+            v: load_draft_linear(ctx, f, "$l.self_attn.v_proj", DRAFT_KV, D)?,
+            o: load_draft_linear(ctx, f, "$l.self_attn.o_proj", D, Q_DIM)?,
+            gate: load_draft_linear(ctx, f, "$l.mlp.gate_proj", FF, D)?,
+            up: load_draft_linear(ctx, f, "$l.mlp.up_proj", FF, D)?,
+            down: load_draft_linear(ctx, f, "$l.mlp.down_proj", D, FF)?,
+            k_cache: Metal.buf_new(ctx, kv_bytes),
+            v_cache: Metal.buf_new(ctx, kv_bytes),
+        })
+    }
+    let chunk = MAX_CHUNK.to_u64()
+    let b = BLOCK.to_u64()
+    let d = D.to_u64()
+    let kv = DRAFT_KV.to_u64()
+    let ids = Metal.buf_new(ctx, b * 4)
+    for i in 1..b {
+        Metal.buf_write_u32(ids, i, MASK_TOKEN)
+    }
+    Drafter {
+        pipes: DraftPipes {
+            cast_half: pipe_or_fail(ctx, "cast_half")?,
+            swiglu: pipe_or_fail(ctx, "swiglu_half")?,
+            conv_in: pipe_or_fail(ctx, "draft_conv_in")?,
+            conv_out_add: pipe_or_fail(ctx, "draft_conv_out_add")?,
+            q_norm_rope: pipe_or_fail(ctx, "draft_q_norm_rope")?,
+            kv_write: pipe_or_fail(ctx, "draft_kv_write")?,
+            attn_segment: pipe_or_fail(ctx, "draft_attn_segment")?,
+            topk: pipe_or_fail(ctx, "draft_topk")?,
+            select: pipe_or_fail(ctx, "draft_select")?,
+        },
+        layers: move layers,
+        fc: load_draft_linear(ctx, f, "fc", D, TAP_LAYERS * D)?,
+        ctx_norm: load_plain(ctx, f, "hidden_norm")?,
+        out_norm: load_plain(ctx, f, "norm")?,
+        select_proj: load_draft_linear(ctx, f, "candidate_selector.hidden_projection", RANK, D)?,
+        pred: load_plain(ctx, f, "candidate_selector.predecessor_codebook")?,
+        succ: load_plain(ctx, f, "candidate_selector.successor_codebook")?,
+        taps: Metal.buf_new(ctx, chunk * (TAP_LAYERS * D).to_u64() * 2),
+        ids: ids,
+        x: Metal.buf_new(ctx, b * d * 4),
+        ctx_f32: Metal.buf_new(ctx, chunk * d * 4),
+        ctx_f16: Metal.buf_new(ctx, chunk * d * 2),
+        fc_out: Metal.buf_new(ctx, chunk * d * 4),
+        norm: Metal.buf_new(ctx, b * d * 4),
+        in_f16: Metal.buf_new(ctx, b * FF.to_u64() * 2),
+        dyn_k: Metal.buf_new(ctx, b * CONV_DIM.to_u64() * 4),
+        q_f32: Metal.buf_new(ctx, b * Q_DIM.to_u64() * 4),
+        q_f16: Metal.buf_new(ctx, b * Q_DIM.to_u64() * 2),
+        k_f32: Metal.buf_new(ctx, chunk * kv * 4),
+        v_f32: Metal.buf_new(ctx, chunk * kv * 4),
+        out: Metal.buf_new(ctx, b * d * 4),
+        ff_g: Metal.buf_new(ctx, b * FF.to_u64() * 4),
+        ff_u: Metal.buf_new(ctx, b * FF.to_u64() * 4),
+        rot: Metal.buf_new(ctx, b * d * 2),
+        logits: Metal.buf_new(ctx, b * VOCAB.to_u64() * 4),
+        cand: Metal.buf_new(ctx, b * 16 * 4),
+        score: Metal.buf_new(ctx, b * 16 * 4),
+        hidden: Metal.buf_new(ctx, b * RANK.to_u64() * 4),
+    }
+}
+
+fn encode_norm(model: PuliModel, x: i64, w: i64, out: i64, n: u32) -> () needs { Metal } {
+    let ctx = model.ctx
+    Metal.set_pipe(ctx, model.pipes.rms_norm)
+    Metal.set_buf(ctx, 0, x, 0)
+    Metal.set_buf(ctx, 1, w, 0)
+    Metal.set_buf(ctx, 2, out, 0)
+    Metal.set_u32_4(ctx, 3, n, D, 1, 0)
+    Metal.set_f32_4(ctx, 4, RMS_EPS, 0.0, 0.0, 0.0)
+    Metal.dispatch_tg(ctx, n, 1, 1, if n <= DOT_MAX { 1024 } else { 256 }, 1, 1)
+}
+
+fn encode_cast(ctx: i64, dr: Drafter, x: i64, out: i64, count: u32) -> () needs { Metal } {
+    Metal.set_pipe(ctx, dr.pipes.cast_half)
+    Metal.set_buf(ctx, 0, x, 0)
+    Metal.set_buf(ctx, 1, out, 0)
+    Metal.dispatch_threads(ctx, count, 1, 1, 256, 1, 1)
+}
+
+// Keys and values of n tokens starting at pos, from FP16 inputs, into a layer's cache.
+fn encode_draft_kv(model: PuliModel, dr: Drafter, l: DraftLayer, input: i64, pos: u32, n: u32) -> () needs { Metal } {
+    let ctx = model.ctx
+    encode_quant_mul(ctx, model.pipes, input, l.k, dr.k_f32, n)
+    encode_quant_mul(ctx, model.pipes, input, l.v, dr.v_f32, n)
+    Metal.barrier(ctx)
+    Metal.set_pipe(ctx, dr.pipes.kv_write)
+    Metal.set_buf(ctx, 0, dr.k_f32, 0)
+    Metal.set_buf(ctx, 1, dr.v_f32, 0)
+    Metal.set_buf(ctx, 2, l.k_norm, 0)
+    Metal.set_buf(ctx, 3, l.k_cache, 0)
+    Metal.set_buf(ctx, 4, l.v_cache, 0)
+    Metal.set_u32_4(ctx, 5, pos, DRAFT_CAP, 0, 0)
+    Metal.set_f32_4(ctx, 6, RMS_EPS, ROPE_THETA, 0.0, 0.0)
+    Metal.dispatch_tg(ctx, 8, n, 1, 32, 1, 1)
+}
+
+// Add Puli's hidden states in taps[0..n], for the tokens at pos.., to the drafter's context.
+pub fn encode_draft_context(model: PuliModel, dr: Drafter, pos: u32, n: u32) -> () needs { Metal } {
+    let ctx = model.ctx
+    Metal.barrier(ctx)
+    encode_quant_mul(ctx, model.pipes, dr.taps, dr.fc, dr.fc_out, n)
+    Metal.barrier(ctx)
+    encode_norm(model, dr.fc_out, dr.ctx_norm, dr.ctx_f32, n)
+    Metal.barrier(ctx)
+    encode_cast(ctx, dr, dr.ctx_f32, dr.ctx_f16, n * D)
+    for i in 0..DRAFT_LAYERS {
+        Metal.barrier(ctx)
+        encode_draft_kv(model, dr, dr.layers[i], dr.ctx_f16, pos, n)
+    }
+}
+
+fn encode_conv(ctx: i64, pipe: i32, x: i64, dyn_k: i64, base: i64, out: i64) -> () needs { Metal } {
+    Metal.set_pipe(ctx, pipe)
+    Metal.set_buf(ctx, 0, x, 0)
+    Metal.set_buf(ctx, 1, dyn_k, 0)
+    Metal.set_buf(ctx, 2, base, 0)
+    Metal.set_buf(ctx, 3, out, 0)
+    Metal.set_u32_4(ctx, 4, D, 0, 0, 0)
+    Metal.dispatch_threads(ctx, D, BLOCK, 1, 256, 1, 1)
+}
+
+// norm = rms(x) * w, then the convolution's kernels from it, then in_f16 = the convolved input of the sublayer.
+fn encode_sublayer_in(model: PuliModel, dr: Drafter, w: i64, kernel: QuantWeight, base: i64) -> () needs { Metal } {
+    let ctx = model.ctx
+    Metal.barrier(ctx)
+    encode_norm(model, dr.x, w, dr.norm, BLOCK)
+    Metal.barrier(ctx)
+    encode_cast(ctx, dr, dr.norm, dr.in_f16, BLOCK * D)
+    Metal.barrier(ctx)
+    encode_quant_mul(ctx, model.pipes, dr.in_f16, kernel, dr.dyn_k, BLOCK)
+    Metal.barrier(ctx)
+    encode_conv(ctx, dr.pipes.conv_in, dr.norm, dr.dyn_k, base, dr.in_f16)
+    Metal.barrier(ctx)
+}
+
+// Guess the GUESSES tokens after `last`, which sits at position at, into scratch.tok_ids[1..]; tok_ids[0] = last.
+pub fn encode_draft(model: PuliModel, dr: Drafter, last: u32, at: u32) -> () needs { Metal } {
+    let ctx = model.ctx
+    let p = model.pipes
+    let sc = model.scratch
+    Metal.buf_write_u32(dr.ids, 0, last)
+    Metal.buf_write_u32(sc.tok_ids, 0, last)
+    Metal.barrier(ctx)
+    encode_embed(model, dr.ids, dr.x, BLOCK)
+
+    let first = if at >= SLIDING_WIN { (at + 1 - SLIDING_WIN) / 32 * 32 } else { 0 }
+    let segments = (at + BLOCK - 1 - first) / ATTN_SEG + 1
+    for i in 0..DRAFT_LAYERS {
+        let l = dr.layers[i]
+        encode_sublayer_in(model, dr, l.in_norm, l.attn_kernel, l.attn_base)
+        encode_quant_mul(ctx, p, dr.in_f16, l.q, dr.q_f32, BLOCK)
+        encode_draft_kv(model, dr, l, dr.in_f16, at, BLOCK)
+        Metal.set_pipe(ctx, dr.pipes.q_norm_rope)
+        Metal.set_buf(ctx, 0, dr.q_f32, 0)
+        Metal.set_buf(ctx, 1, l.q_norm, 0)
+        Metal.set_buf(ctx, 2, dr.q_f16, 0)
+        Metal.set_u32_4(ctx, 3, at, 0, 0, 0)
+        Metal.set_f32_4(ctx, 4, RMS_EPS, ROPE_THETA, 0.0, 0.0)
+        Metal.dispatch_tg(ctx, 32, BLOCK, 1, 32, 1, 1)
+        Metal.barrier(ctx)
+        Metal.set_pipe(ctx, dr.pipes.attn_segment)
+        Metal.set_buf(ctx, 0, dr.q_f16, 0)
+        Metal.set_buf(ctx, 1, l.k_cache, 0)
+        Metal.set_buf(ctx, 2, l.v_cache, 0)
+        Metal.set_buf(ctx, 3, sc.part_o, 0)
+        Metal.set_buf(ctx, 4, sc.part_ms, 0)
+        Metal.set_u32_4(ctx, 5, at, SLIDING_WIN, DRAFT_CAP, first)
+        Metal.dispatch_tg(ctx, 8, segments, 1, 32, 1, 1)
+        Metal.barrier(ctx)
+        Metal.set_pipe(ctx, p.attn_merge)
+        Metal.set_buf(ctx, 0, sc.part_o, 0)
+        Metal.set_buf(ctx, 1, sc.part_ms, 0)
+        Metal.set_buf(ctx, 2, dr.q_f32, 0)
+        Metal.set_u32_4(ctx, 3, segments, 32 * BLOCK, 1, 0)
+        Metal.dispatch_tg(ctx, 32 * BLOCK, 1, 1, 32, 1, 1)
+        Metal.barrier(ctx)
+        encode_cast(ctx, dr, dr.q_f32, dr.in_f16, BLOCK * Q_DIM)
+        Metal.barrier(ctx)
+        encode_quant_mul(ctx, p, dr.in_f16, l.o, dr.out, BLOCK)
+        Metal.barrier(ctx)
+        encode_conv(ctx, dr.pipes.conv_out_add, dr.out, dr.dyn_k, l.attn_base, dr.x)
+
+        encode_sublayer_in(model, dr, l.post_norm, l.mlp_kernel, l.mlp_base)
+        encode_quant_mul(ctx, p, dr.in_f16, l.gate, dr.ff_g, BLOCK)
+        encode_quant_mul(ctx, p, dr.in_f16, l.up, dr.ff_u, BLOCK)
+        Metal.barrier(ctx)
+        Metal.set_pipe(ctx, dr.pipes.swiglu)
+        Metal.set_buf(ctx, 0, dr.ff_g, 0)
+        Metal.set_buf(ctx, 1, dr.ff_u, 0)
+        Metal.set_buf(ctx, 2, dr.in_f16, 0)
+        Metal.dispatch_threads(ctx, BLOCK * FF, 1, 1, 256, 1, 1)
+        Metal.barrier(ctx)
+        encode_quant_mul(ctx, p, dr.in_f16, l.down, dr.out, BLOCK)
+        Metal.barrier(ctx)
+        encode_conv(ctx, dr.pipes.conv_out_add, dr.out, dr.dyn_k, l.mlp_base, dr.x)
+    }
+
+    // The first token's output is not used: row i of the rest guesses token i + 1.
+    Metal.barrier(ctx)
+    Metal.set_pipe(ctx, p.rms_norm)
+    Metal.set_buf(ctx, 0, dr.x, D.to_u64() * 4)
+    Metal.set_buf(ctx, 1, dr.out_norm, 0)
+    Metal.set_buf(ctx, 2, dr.norm, 0)
+    Metal.set_u32_4(ctx, 3, GUESSES, D, 1, 0)
+    Metal.set_f32_4(ctx, 4, RMS_EPS, 0.0, 0.0, 0.0)
+    Metal.dispatch_tg(ctx, GUESSES, 1, 1, 1024, 1, 1)
+    Metal.barrier(ctx)
+    encode_cast(ctx, dr, dr.norm, dr.in_f16, GUESSES * D)
+    encode_head(model, dr.norm, dr.rot, dr.logits, GUESSES)
+    encode_quant_mul(ctx, p, dr.in_f16, dr.select_proj, dr.hidden, GUESSES)
+    Metal.barrier(ctx)
+    Metal.set_pipe(ctx, dr.pipes.topk)
+    Metal.set_buf(ctx, 0, dr.logits, 0)
+    Metal.set_buf(ctx, 1, dr.cand, 0)
+    Metal.set_buf(ctx, 2, dr.score, 0)
+    Metal.set_u32_4(ctx, 3, VOCAB, 0, 0, 0)
+    Metal.set_f32_4(ctx, 4, OUT_MULT, LOGIT_CAP, 0.0, 0.0)
+    Metal.dispatch_tg(ctx, GUESSES, 1, 1, 1024, 1, 1)
+    Metal.barrier(ctx)
+    Metal.set_pipe(ctx, dr.pipes.select)
+    Metal.set_buf(ctx, 0, sc.tok_ids, 0)
+    Metal.set_buf(ctx, 1, dr.cand, 0)
+    Metal.set_buf(ctx, 2, dr.score, 0)
+    Metal.set_buf(ctx, 3, dr.hidden, 0)
+    Metal.set_buf(ctx, 4, dr.pred, 0)
+    Metal.set_buf(ctx, 5, dr.succ, 0)
+    Metal.dispatch_tg(ctx, 1, 1, 1, 512, 1, 1)
+}

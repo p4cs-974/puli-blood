@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>puli-blood: Loyal Puli 30B in Blood</title>
+<meta name="description" content="Run Loyal Puli 30B on a Mac with an engine written in Blood and Metal. Up to 1.66× faster replies than the original MLX code.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 32'%3E%3Cpath fill='%23cb3a43' d='M12 0C9 7 0 13 0 21a12 11 0 0 0 24 0C24 13 15 7 12 0z'/%3E%3C/svg%3E">
+<style>
+:root { color-scheme: dark; --bg: #0c0c0c; --ink: #e9e7e3; --dim: #a09d98; --line: #34312e; --box: #171512; --red: #cb3a43; --red-text: #e9535d; }
+* { box-sizing: border-box; }
+html { background: var(--bg); scroll-behavior: smooth; }
+body { margin: 0; color: var(--ink); font: 15px/1.7 ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; }
+main { max-width: 1240px; margin: 0 auto; padding: clamp(48px, 9vw, 120px) clamp(20px, 4vw, 48px) 64px; }
+a { color: var(--red-text); text-underline-offset: 4px; text-decoration-thickness: 1px; }
+a:focus-visible, button:focus-visible, pre:focus-visible { outline: 2px solid var(--red-text); outline-offset: 3px; }
+p { margin: 0 0 1em; }
+.logo { display: flex; align-items: flex-end; gap: .14em; margin: 0 0 40px; color: var(--red); font: 400 clamp(52px, 9vw, 84px)/.9 Impact, "Haettenschweiler", "Arial Narrow Bold", sans-serif; letter-spacing: .01em; filter: url(#ink); }
+.logo svg { height: .86em; flex: none; }
+.lead { font-size: clamp(16px, 1.6vw, 18px); max-width: 76ch; }
+mark { background: none; color: #0c0c0c; font-weight: 700; position: relative; isolation: isolate; padding: 0 .4ch; white-space: nowrap; }
+mark::before { content: ""; position: absolute; inset: .1em 0; background: var(--red); border-radius: 2px; z-index: -1; filter: url(#ink); }
+.dim { color: var(--dim); }
+section { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 20px 72px; padding-top: clamp(64px, 9vw, 112px); }
+h2 { font-size: 18px; font-weight: 500; letter-spacing: .06em; text-transform: uppercase; margin: 0 0 14px; }
+h3 { font-size: 15px; font-weight: 500; margin: 0 0 12px; }
+.side { color: var(--dim); }
+pre { background: var(--box); margin: 0; padding: 44px 24px 22px; overflow-x: auto; font: inherit; font-size: 14px; }
+.code { position: relative; }
+.code button { position: absolute; top: 0; right: 0; padding: 10px 16px; background: var(--box); border: 0; color: var(--dim); font: inherit; font-size: 13px; cursor: pointer; }
+.code button:hover { color: var(--ink); }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; }
+.scroll + h3 { margin-top: 44px; }
+th { text-align: left; font-weight: 400; color: var(--dim); padding: 0 16px 12px 0; white-space: nowrap; }
+td { padding: 9px 16px 9px 0; white-space: nowrap; }
+.n { text-align: right; padding-right: 0; padding-left: 16px; }
+.us { color: var(--red-text); }
+td.bar { width: 42%; min-width: 150px; }
+.track { display: block; height: 20px; background: repeating-linear-gradient(135deg, var(--line) 0 1px, transparent 1px 6px); }
+.track i { display: block; height: 100%; background: var(--red); filter: url(#ink); }
+ul { margin: 0; padding: 0; list-style: none; }
+li { padding-left: 2ch; text-indent: -2ch; margin-bottom: .6em; }
+li::before { content: "- "; color: var(--red-text); }
+.links { display: flex; flex-wrap: wrap; gap: 8px 28px; margin-top: 28px; }
+footer { margin-top: clamp(64px, 9vw, 112px); padding-top: 24px; border-top: 1px solid var(--line); color: var(--dim); font-size: 13.5px; }
+@media (max-width: 860px) { section { grid-template-columns: minmax(0, 1fr); } body { font-size: 14px; } }
+@media (max-width: 640px) { .bars tr > :nth-child(2) { display: none; } .n { padding-left: 10px; } td, th { padding-right: 10px; } }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+@media (forced-colors: active) { mark { text-decoration: underline; color: CanvasText; } }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="ink" x="-2%" y="-8%" width="104%" height="116%"><feTurbulence type="fractalNoise" baseFrequency=".09" numOctaves="2" seed="4"/><feDisplacementMap in="SourceGraphic" scale="4"/></filter></svg>
+<main>
+<header>
+<h1 class="logo"><svg viewBox="0 0 24 32" aria-hidden="true"><path fill="currentColor" d="M12 0C9 7 0 13 0 21a12 11 0 0 0 24 0C24 13 15 7 12 0z"/></svg>PULI BLOOD</h1>
+<p class="lead"><a href="https://loyal.ai/puli">Loyal Puli 30B</a> on your Mac, with an engine written in <a href="https://blood-lang.org">Blood</a> and Metal.<br>
+Same weights. Replies up to <mark>1.66× FASTER</mark> than the original code.<br>
+<mark>128K CONTEXT</mark>, thinking, tool calls, and a local server.</p>
+<p><span class="us">Powered by Loyal Puli 30B by <a href="https://loyal.ai">Loyal</a>.</span> <span class="dim">An independent project. Loyal did not make or endorse it.</span></p>
+<p class="links"><a href="#run">Run it</a><a href="https://github.com/p4cs-974/puli-blood">GitHub</a><a href="https://huggingface.co/LoyalAI/Loyal-Puli-30B">Weights, from Loyal</a></p>
+</header>
+
+<section>
+<div><h2>Against the original</h2>
+<p class="side">Both run Puli’s own weights with the same drafter. The original is Loyal’s <code>puli_mlx.py</code>. The two wrote the same 96 tokens in these runs.</p>
+<p class="side">M4 Pro, 16 GPU cores, 24 GB. Average of two runs each, on 22 December 2026, before the context grew from 8k to 128k.</p></div>
+<div>
+<h3>Writing the reply, tokens per second</h3>
+<div class="scroll"><table class="bars">
+<tr><th>prompt</th><th>time taken: <span class="us">puli-blood</span> of original (100%)</th><th class="n"></th><th class="n">puli-blood</th><th class="n">original</th></tr>
+<tr><td>77 tokens</td><td class="bar"><span class="track"><i style="width:84.5%"></i></span></td><td class="n us">1.18×</td><td class="n">34.9</td><td class="n dim">29.5</td></tr>
+<tr><td>1,019 tokens</td><td class="bar"><span class="track"><i style="width:79.1%"></i></span></td><td class="n us">1.26×</td><td class="n">30.1</td><td class="n dim">23.8</td></tr>
+<tr><td>3,969 tokens</td><td class="bar"><span class="track"><i style="width:60.3%"></i></span></td><td class="n us">1.66×</td><td class="n">27.7</td><td class="n dim">16.7</td></tr>
+</table></div>
+<h3>Reading the prompt, tokens per second</h3>
+<div class="scroll"><table class="bars">
+<tr><th>prompt</th><th>time taken: <span class="us">puli-blood</span> of original (100%)</th><th class="n"></th><th class="n">puli-blood</th><th class="n">original</th></tr>
+<tr><td>77 tokens</td><td class="bar"><span class="track"><i style="width:62.2%"></i></span></td><td class="n us">1.61×</td><td class="n">82</td><td class="n dim">51</td></tr>
+<tr><td>1,019 tokens</td><td class="bar"><span class="track"><i style="width:99%"></i></span></td><td class="n dim">same</td><td class="n">106</td><td class="n dim">105</td></tr>
+<tr><td>3,969 tokens</td><td class="bar"><span class="track"><i style="width:100%"></i></span></td><td class="n dim">same</td><td class="n">101</td><td class="n dim">101</td></tr>
+</table></div>
+<p class="dim" style="margin-top:24px">Without the drafter the original is a little faster: about 26 tokens per second against 24.</p>
+</div>
+</section>
+
+<section>
+<div><h2>It reads once</h2>
+<p class="side">An assistant’s instructions and tools are long. Reading them the first time can take most of a minute, so puli-blood saves what it has read on disk.</p></div>
+<div><h3>Time to the first token, 3,740-token start</h3>
+<div class="scroll"><table>
+<tr><th></th><th class="n">wait</th></tr>
+<tr><td>first chat ever</td><td class="n dim">39.6 s</td></tr>
+<tr><td>a new chat</td><td class="n">0.38 s</td></tr>
+<tr><td>next message</td><td class="n">0.38 s</td></tr>
+<tr><td>the app adds a tool mid-chat</td><td class="n">2.0 s</td></tr>
+<tr><td>a new chat, model not loaded</td><td class="n">3.1 s</td></tr>
+</table></div>
+<p class="dim" style="margin-top:24px">Measured on the same Mac through the server, with random numbers in place of the weights. The amount of work is the same.</p></div>
+</section>
+
+<section>
+<div><h2>Same model</h2><p class="side">puli-blood changes how Puli runs, not what it knows. We have not repeated Loyal’s tests.</p></div>
+<div><div class="scroll"><table>
+<tr><th></th><th>puli-blood</th><th>original</th></tr>
+<tr><td class="dim">weights</td><td>Loyal’s, unchanged, 6.9 GB</td><td>6.9 GB</td></tr>
+<tr><td class="dim">written in</td><td>Blood and Metal</td><td>Python and MLX</td></tr>
+<tr><td class="dim">context</td><td>131,068 tokens</td><td>131K</td></tr>
+<tr><td class="dim">choosing words</td><td>most likely only</td><td>most likely, or sampled</td></tr>
+<tr><td class="dim">scores</td><td colspan="2"><a href="https://loyal.ai/puli">on Loyal’s page</a></td></tr>
+</table></div></div>
+</section>
+
+<section id="run">
+<div><h2>Run it</h2>
+<p class="side">You need an Apple silicon Mac with about 13 GB of free memory, and 9 GB of disk. Only an M4 Pro on macOS 27.2 has been tested.</p>
+<p class="side">The drafter is optional. It makes replies faster.</p></div>
+<div><div class="code"><pre tabindex="0"><code>curl -LO https://github.com/p4cs-974/puli-blood/releases/latest/download/puli-blood-macos-arm64.tar.gz
+tar xzf puli-blood-macos-arm64.tar.gz &amp;&amp; cd puli-blood
+hf download LoyalAI/Loyal-Puli-30B --local-dir models/Puli
+curl -LO https://github.com/p4cs-974/puli-blood/releases/latest/download/drafter.safetensors
+./puli-blood serve</code></pre><button type="button">copy</button></div>
+<p style="margin-top:24px">Then point any OpenAI-compatible app at <code>http://127.0.0.1:8789/v1</code>, model <code>loyal-puli-30b</code>.</p>
+<ul class="dim">
+<li>Prompts up to 7,500 tokens were tested for recall. Longer ones should work, but expect to wait: it reads about 100 new tokens per second.</li>
+<li>It reads text only, and ignores temperature.</li>
+<li><code>hf</code> is the <a href="https://huggingface.co/docs/huggingface_hub/guides/cli">Hugging Face CLI</a>.</li>
+</ul></div>
+</section>
+
+<footer>
+<p>The engine’s code is MIT. The weights are under Loyal’s <a href="https://huggingface.co/LoyalAI/Loyal-Puli-30B/blob/main/LICENSE-NAL.txt">No Anthropic License v1.0</a>: read it before you use them. Among other things, it forbids connecting Puli to Anthropic’s products. Puli is built on Meta’s Muse Glimmer 1.5. The drafter is <a href="https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2">z-lab’s DFlash2</a>, reduced to 4 bits, under Apache 2.0.</p>
+</footer>
+</main>
+<script>
+const button = document.querySelector('.code button');
+button.addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(document.querySelector('.code code').textContent); button.textContent = 'copied'; }
+  catch { button.textContent = 'copy failed'; }
+  setTimeout(() => button.textContent = 'copy', 1500);
+});
+</script>
+</body>
+</html>

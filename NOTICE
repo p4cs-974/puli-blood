@@ -1,0 +1,4 @@
+drafter.safetensors (attached to releases) is derived from Muse-Glimmer-30B-DFlash2
+https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2, a mirror of https://huggingface.co/incoai/Muse-Glimmer-30B-DFlash2
+Licensed under the Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
+Changes: linear layers reduced to 4 bits with one scale per 64 weights, norms and convolution kernels stored as FP32, codebooks as FP16 (convert_drafter.py).

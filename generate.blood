@@ -1,0 +1,143 @@
+namespace puli_blood
+
+const END_OF_TEXT: u32 = 200001
+const EOM: u32 = 200007
+const EOT: u32 = 200008
+const START: u32 = 200022
+const MESSAGE_TOKEN: u32 = 200023
+
+fn is_stop(t: u32) -> bool {
+    t == END_OF_TEXT || t == EOT
+}
+
+// Whether the next line waiting on stdin is empty. Takes what has arrived, without waiting.
+fn canceled(mut input: std.bytes.Bytes) -> bool needs { std.sys.Stdio, Metal } fails { std.sys.IoError } {
+    while Metal.stdin_ready() == 1 {
+        if std.sys.Stdio.read_in(mut input)? == 0 {
+            break
+        }
+    }
+    input.len() > 0 && input.view_of()[0] == 10
+}
+
+fn emit(t: u32, sep: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$sep$t").view_of())?
+}
+
+// Writes the reply to stdout as comma-separated tokens, as they come, and a newline.
+// The start of the prompt that the cache has is not read again. The rows of the first `mark` tokens, which other prompts share, are saved.
+// In a session the reply starts with the number of reused tokens and a colon, and an empty line on stdin ends it early.
+// Prefill, then greedy decoding: with a drafter one command buffer per GUESSES guesses and their check, else one per token.
+pub fn generate(mut model: PuliModel, drafter: Option<Drafter>, mut cache: Cache, session: bool, mut input: std.bytes.Bytes, prompt: [u32], max_new: u64, mark: u64, chunk: u64) -> () needs { std.sys.Stdio, std.sys.Fs, Metal } fails { std.sys.IoError } {
+    let ctx = model.ctx
+    let total = prompt.len()
+    let t0 = Metal.time_ns()
+    let reused = reuse(mut cache, model, drafter, prompt)
+    model.kv_offset = reused.to_u32()
+    if session {
+        std.sys.Stdio.write_out(std.bytes.of_str("$reused:").view_of())?
+    }
+    Metal.profile_report(ctx, std.bytes.of_str("load").view_of())
+
+    let pos = reused
+    while pos < total {
+        let stop = if pos < mark && mark < total { mark } else { total }
+        let end = std.num.min(pos + chunk, stop)
+        let n = (end - pos).to_u32()
+        for i in pos..end {
+            Metal.buf_write_u32(model.scratch.tok_ids, i - pos, prompt[i])
+        }
+        // The drafter only looks back SLIDING_WIN tokens.
+        let drafts = end + SLIDING_WIN.to_u64() > total || (end + SLIDING_WIN.to_u64() > mark && pos < mark)
+        Metal.cmd_begin(ctx)
+        let taps = if drafter is .Some(dr) { if drafts { dr.taps } else { 0 } } else { 0 }
+        encode_forward(model, n, if end == total { 1 } else { 0 }, taps)
+        if drafter is .Some(dr) {
+            if drafts {
+                encode_draft_context(model, dr, pos.to_u32(), n)
+            }
+        }
+        Metal.cmd_commit_wait(ctx)
+        model.kv_offset = end.to_u32()
+        for i in pos..end {
+            cache.tokens.push(prompt[i])
+        }
+        wrote(mut cache, end)
+        pos = end
+        if pos == mark {
+            save_cache(cache, model, drafter, mark)
+        }
+        if pos < total && session && canceled(mut input)? {
+            std.sys.Stdio.write_out(std.bytes.of_str("\n").view_of())?
+            return
+        }
+    }
+    let t1 = Metal.time_ns()
+    Metal.profile_report(ctx, std.bytes.of_str("prefill").view_of())
+
+    let out: Vec<u32> = Vec.with_capacity(max_new)
+    let last = Metal.buf_read_u32(model.scratch.argmax_id, 0)
+    out.push(last)
+    emit(last, "")?
+    let steps: Vec<u64> = Vec.with_capacity(max_new) // GPU time of each, in us
+    let fresh: u32 = 0 // tokens checked last time whose hidden states the drafter has not seen
+    while out.len() < max_new && !is_stop(last) && !(session && canceled(mut input)?) {
+        let at = model.kv_offset
+        Metal.cmd_begin(ctx)
+        if drafter is .Some(dr) {
+            if fresh > 0 {
+                encode_draft_context(model, dr, at - fresh, fresh)
+            }
+            encode_draft(model, dr, last, at)
+            Metal.barrier(ctx)
+            encode_forward(model, BLOCK, BLOCK, dr.taps)
+        } else {
+            Metal.buf_write_u32(model.scratch.tok_ids, 0, last)
+            encode_forward(model, 1, 1, 0)
+        }
+        let before = Metal.gpu_ns(ctx)
+        Metal.cmd_commit_wait(ctx)
+        steps.push((Metal.gpu_ns(ctx) - before) / 1000)
+
+        // Row i holds Puli's choice after token i. Keep going while the next guess is that choice.
+        let guesses: u32 = if drafter.is_some() { GUESSES } else { 0 }
+        let used: u32 = 0
+        loop {
+            last = Metal.buf_read_u32(model.scratch.argmax_id, used.to_u64())
+            out.push(last)
+            emit(last, ",")?
+            used += 1
+            if used > guesses || out.len() >= max_new || is_stop(last) || Metal.buf_read_u32(model.scratch.tok_ids, used.to_u64()) != last {
+                break
+            }
+        }
+        model.kv_offset = at + used
+        wrote(mut cache, (at + BLOCK).to_u64())
+        fresh = used
+    }
+
+    std.sys.Stdio.write_out(std.bytes.of_str("\n").view_of())?
+
+    // The drafter has not seen the last `fresh` tokens, so the next prompt reads them again.
+    let kept = (model.kv_offset - fresh).to_u64()
+    while cache.tokens.len() > kept {
+        let _ = cache.tokens.pop() catch {
+            NotFound => break
+        }
+    }
+    for i in cache.tokens.len()..kept {
+        cache.tokens.push(out[i - total])
+    }
+
+    let t2 = Metal.time_ns()
+    steps.sort()
+    let gpu_us = if steps.is_empty() { 0 } else { steps[steps.len() / 2] }
+    Metal.profile_report(ctx, std.bytes.of_str("decode").view_of())
+    let n = std.num.max(out.len() - 1, 1)
+    let steps1 = std.num.max(steps.len(), 1)
+    let tps = n * 10000000000 / std.num.max(t2 - t1, 1)
+    let ptps = (total - reused) * 10000000000 / std.num.max(t1 - t0, 1)
+    let per = (out.len() - 1) * 100 / steps1
+    let mb = Metal.allocated_bytes(ctx) / 1048576
+    std.sys.Stdio.eprintln("[puli-blood] in=$total cached=$reused out=${out.len()} ttft=${(t1 - t0) / 1000000}ms prefill=${ptps / 10}.${ptps % 10} tok/s decode=${tps / 10}.${tps % 10} tok/s step=${(t2 - t1) / 1000 / steps1}us median_gpu=${gpu_us}us tokens/step=${per / 100}.${per % 100 / 10}${per % 10} gpu_mem=$mb MB")
+}

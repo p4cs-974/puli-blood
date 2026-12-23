@@ -1,0 +1,4 @@
+# only for convert_drafter.py and the checks in bench/
+mlx
+numpy
+transformers==5.*

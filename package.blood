@@ -1,0 +1,14 @@
+Package {
+    name: "puli_blood"
+    version: "0.1.0"
+    entry: "puli_blood.main"
+    ffi: Ffi {
+        symbols: ["mtl_*"]
+        macos: Link {
+            c_sources: ["c/metal_bridge.m"]
+            c_flags: ["-fobjc-arc", "-O3"]
+            frameworks: ["Metal", "Foundation"]
+        }
+    }
+    deps: [Dep { name: "regex", source: .Blood }]
+}

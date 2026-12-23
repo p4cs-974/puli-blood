@@ -1,0 +1,583 @@
+namespace puli_blood
+
+// OpenAI-compatible chat server. One loop serves every connection and starts the engine, this same program, as a child process with the
+// first request. After an idle time it stops the engine, so the memory is free for other models. Replies always take the top token.
+
+const MODEL_ID: str = "loyal-puli-30b"
+const CREDIT: str = "Powered by Loyal Puli 30B by Loyal (https://loyal.ai)" // required by LICENSE-NAL.txt, section 10
+const SECOND: u64 = 1_000_000_000
+
+struct Options {
+    port: u16 = 8789,
+    model: str = "models/Puli",
+    engine: str = "./puli-blood",
+    idle: u64 = 1200, // seconds
+}
+
+@derive(std.Eq, Copy)
+enum Step {
+    Reading,
+    Chat, // waits for the engine
+    Unload, // waits for the engine
+    Answering,
+}
+
+struct Conn {
+    fd: i32,
+    rx: std.bytes.Bytes,
+    step: Step,
+    body: str,
+}
+
+struct Job {
+    fd: i32,
+    gone: bool, // the client left: wait for the engine to stop
+    request: str,
+    stream: bool,
+    base: str, // the fields every reply object starts with
+    prompt_len: u64,
+    reused: u64,
+    reply: Reply,
+    out: Vec<u32>,
+    number: u64, // the digits read from the engine so far
+    digits: bool,
+    thinking: str, // the whole reply, for a request without "stream"
+    text: str,
+    calls: str,
+    looped: bool,
+    sent: u64, // when the client last got something
+}
+
+pub fn serve(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let options = Options {}
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let value = args[i + 1].clone()
+        match args[i] {
+            "--port" => options.port = (std.num.parse_u64(value) ?? 8789).to_u16()
+            "--model" => options.model = value
+            "--engine" => options.engine = value
+            "--idle-unload" => options.idle = std.num.parse_u64(value) ?? 1200
+            _ => {
+                std.sys.Stdio.eprintln("usage: puli-blood serve [--port 8789] [--model models/Puli] [--idle-unload SECONDS]")
+                return 1
+            }
+        }
+        i += 2
+    }
+    let tok = load_tokenizer("${options.model}/tokenizer.json") catch {
+        TokenizerError.Unreadable { msg } => {
+            std.sys.Stdio.eprintln("cannot read the tokenizer: $msg")
+            return 1
+        }
+    }
+    try {
+        run_server(options, tok)?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("cannot serve on port ${options.port} $path")
+            1
+        }
+    }
+}
+
+fn run_server(options: Options, tok: Tokenizer) -> () needs { std.sys.Host } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: options.port }
+    let listener = std.os.into_raw(std.sys.Net.listen(addr, std.sys.ListenOptions {})?)
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poller, listener, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.eprintln("puli-blood on http://127.0.0.1:${options.port}/v1, loads on the first request. $CREDIT")
+
+    let conns: Vec<Conn> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let known: Vec<Conversation> = []
+    let engine: Vec<std.sys.IoChild> = Vec.new_linear() // none or one
+    let jobs: Vec<Job> = [] // none or one
+    let used = std.sys.Clock.now()
+    loop {
+        // Nothing to wait for here while the engine works (read_engine waits) or a request is next in line.
+        let wait: u64 = if jobs.is_empty() { 15 * SECOND } else { 0 }
+        for c in conns {
+            if c.step == .Chat || c.step == .Unload {
+                wait = 0
+            }
+        }
+        std.sys.Poll.wait(mut poller, mut events, .Some(wait)) catch {
+            std.sys.IoError { .. } => break
+        }
+        for e in events {
+            if e.token.raw == 0 {
+                accept(listener, mut poller, mut conns)
+            } else {
+                receive(e.token.raw.to_i32(), mut poller, mut conns, mut jobs, mut engine)
+            }
+        }
+        for c in mut conns {
+            if c.step == .Reading {
+                route(mut c, !engine.is_empty_linear(), !jobs.is_empty())
+            }
+        }
+        // Start what waits, in order of arrival.
+        for c in mut conns {
+            if !jobs.is_empty() || (c.step != .Chat && c.step != .Unload) {
+                continue
+            }
+            if c.step == .Unload {
+                stop_engine(mut engine)
+                send_json(c.fd, 200, "{\"success\": true}")
+                c.step = .Answering
+                finish_conn(c.fd)
+            } else {
+                c.step = .Answering
+                if start_job(mut c, options, tok, mut known, mut engine) is .Some(job) {
+                    jobs.push(move job)
+                }
+            }
+            used = std.sys.Clock.now()
+        }
+        if !jobs.is_empty() {
+            if !read_engine(mut jobs[0], mut engine, tok) {
+                jobs.clear()
+            }
+            used = std.sys.Clock.now()
+        } else if !engine.is_empty_linear() && std.sys.Clock.now() - used >= options.idle * SECOND {
+            stop_engine(mut engine)
+            std.sys.Stdio.eprintln("unloaded after ${options.idle} idle seconds")
+        }
+    }
+    stop_engine(mut engine)
+    std.Vec.drain_with(move engine) { move child => std.sys.IoChild.abort(move child) }
+}
+
+// ---- connections ----
+
+fn accept(listener: i32, mut poller: std.sys.Poller, mut conns: Vec<Conn>) -> () needs { std.sys.Host } {
+    let l = std.os.from_raw(listener)
+    try {
+        let fd = std.os.into_raw(std.sys.Net.accept(l)?)
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?
+        conns.push(Conn { fd, rx: std.bytes.Bytes.new(), step: .Reading, body: "" })
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+    let _ = std.os.into_raw(move l)
+}
+
+// Bytes for a connection, or its end: we end the sending side after a reply and close once the client has closed too.
+fn receive(raw: i32, mut poller: std.sys.Poller, mut conns: Vec<Conn>, mut jobs: Vec<Job>, mut engine: Vec<std.sys.IoChild>) -> () needs { std.sys.Host } {
+    let at = conns.len()
+    for i in 0..conns.len() {
+        if conns[i].fd == raw {
+            at = i
+        }
+    }
+    if at == conns.len() {
+        return // already closed by an earlier event of this round
+    }
+    let fd = std.os.from_raw(raw)
+    let n = std.sys.Net.recv_upto(fd, mut conns[at].rx, 1 << 20) catch {
+        std.sys.IoError { .. } => 0
+    }
+    if n > 0 {
+        let _ = std.os.into_raw(move fd)
+        return
+    }
+    std.sys.Poll.deregister(mut poller, raw) catch {
+        std.sys.IoError { .. } => {}
+    }
+    std.sys.Net.close(move fd) catch {
+        std.sys.IoError { .. } => {}
+    }
+    let _ = conns.try_remove(at)
+    if !jobs.is_empty() && jobs[0].fd == raw {
+        cancel(mut jobs[0], mut engine)
+    }
+}
+
+fn send(raw: i32, text: str) -> bool needs { std.sys.Host } {
+    let fd = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Net.send(fd, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+fn finish_conn(raw: i32) -> () needs { std.sys.Host } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.shutdown_write(fd) catch {
+        std.sys.IoError { .. } => {}
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+fn send_json(fd: i32, status: u64, body: str) -> bool needs { std.sys.Host } {
+    let reason = if status == 200 { "OK" } else if status == 400 { "Bad Request" } else if status == 404 { "Not Found" } else { "Error" }
+    send(fd, "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nX-Model-Credit: $CREDIT\r\nConnection: close\r\n\r\n$body")
+}
+
+fn refuse(mut c: Conn, status: u64, message: str) -> () needs { std.sys.Host } {
+    send_json(c.fd, status, "{\"error\": {\"message\": ${quoted(message)}}}")
+    c.step = .Answering
+    finish_conn(c.fd)
+}
+
+// Answer a request that has arrived in full, or note what it waits for.
+fn route(mut c: Conn, loaded: bool, busy: bool) -> () needs { std.sys.Host } {
+    let end = head_end(c.rx.view_of())
+    if end == 0 {
+        if c.rx.len() > 65536 {
+            refuse(mut c, 400, "the request's head is too long")
+        }
+        return
+    }
+    let head = std.text.from_utf8_slice(c.rx.view_of()[0..end]) catch {
+        std.Malformed { .. } => ""
+    }
+    let lines = head.split("\r\n")
+    let length: u64 = 0
+    for line in lines {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            length = std.num.parse_u64(lower[15..lower.len()].trim()) ?? 0
+        }
+        if lower.starts_with("transfer-encoding:") {
+            return refuse(mut c, 400, "send the body with a Content-Length")
+        }
+        // A web page may not use the model: browsers name the page's site here.
+        if lower.starts_with("origin:") {
+            return refuse(mut c, 400, "requests from web pages are not served")
+        }
+    }
+    if c.rx.len() < end + length {
+        return
+    }
+    let words = lines[0].split(" ")
+    let path = if words.len() > 1 { words[1].clone() } else { "" }
+    let post = words[0] == "POST"
+    if !post && (path == "/health" || path == "/v1/health") {
+        send_json(c.fd, 200, "{\"status\": \"ok\"}")
+    } else if !post && (path == "/v1/models" || path == "/models") {
+        let state = if loaded { "loaded" } else { "unloaded" }
+        send_json(c.fd, 200, "{\"object\": \"list\", \"data\": [{\"id\": \"$MODEL_ID\", \"object\": \"model\", \"owned_by\": \"loyal\", \"credit\": \"$CREDIT\", \"max_model_len\": ${context()}, \"status\": {\"value\": \"$state\"}, \"busy\": $busy}]}")
+    } else if post && path == "/models/unload" {
+        c.step = .Unload
+        return
+    } else if post && (path == "/v1/chat/completions" || path == "/chat/completions") {
+        c.body = std.text.from_utf8_slice(c.rx.view_of()[end..end + length]) catch {
+            std.Malformed { .. } => ""
+        }
+        c.step = .Chat
+        return
+    } else {
+        return refuse(mut c, 404, "Not found: $path")
+    }
+    c.step = .Answering
+    finish_conn(c.fd)
+}
+
+// Where the head's blank line ends, or 0.
+fn head_end(rx: [u8]) -> u64 {
+    for i in 3..rx.len {
+        if rx[i] == 10 && rx[i - 1] == 13 && rx[i - 2] == 10 && rx[i - 3] == 13 {
+            return i + 1
+        }
+    }
+    0
+}
+
+pub fn context() -> u64 {
+    (FULL_CAP - BLOCK).to_u64()
+}
+
+// ---- engine ----
+
+fn start_engine(options: Options) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let cache = std.sys.Env.var("PULI_CACHE") ?? "$home/Library/Caches/puli-blood"
+    std.sys.Fs.make_dir_all(cache)?
+    // env(1) adds to the environment; Command.env would replace it.
+    let args: Vec<str> = ["PULI_CACHE=$cache"]
+    if std.sys.Env.var("PULI_DRAFTER") is .None && std.sys.Fs.exists("drafter.safetensors")? {
+        args.push("PULI_DRAFTER=drafter.safetensors")
+    }
+    args.push(options.engine.clone())
+    args.push(options.model.clone())
+    args.push("kernels/puli.metal")
+    args.push("-")
+    std.sys.spawn_io(
+        std.sys.Command { program: "/usr/bin/env", args: move args, cwd: "", stdout: .Capture, stderr: .Inherit, timeout_ns: 0 },
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true },
+    )?
+}
+
+// At the end of its input the engine saves the conversation and exits.
+fn stop_engine(mut engine: Vec<std.sys.IoChild>) -> () needs { std.sys.Host } {
+    let child = engine.pop_linear() catch {
+        NotFound => return
+    }
+    child.close_stdin()
+    let ended = child.wait_within(20 * SECOND) catch {
+        std.sys.IoError { .. } => .None
+    }
+    if ended is .None {
+        std.sys.Stdio.eprintln("the engine did not stop: killed")
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+fn write_engine(mut engine: Vec<std.sys.IoChild>, text: str) -> bool {
+    let child = engine.pop_linear() catch {
+        NotFound => return false
+    }
+    let ok = try {
+        child.write_all(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    engine.push_linear(move child)
+    ok
+}
+
+// Add what the engine writes within 20 ms to `into`. False when the engine has ended.
+fn read_some(mut engine: Vec<std.sys.IoChild>, mut into: std.bytes.Bytes) -> bool {
+    let child = engine.pop_linear() catch {
+        NotFound => return false
+    }
+    let alive = try {
+        child.read_stdout_within(mut into, SECOND / 50)? > 0
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .TimedOut
+    }
+    engine.push_linear(move child)
+    alive
+}
+
+fn cancel(mut job: Job, mut engine: Vec<std.sys.IoChild>) -> () needs { std.sys.Host } {
+    if !job.gone {
+        job.gone = true
+        std.sys.Stdio.eprintln("client left")
+        let _ = write_engine(mut engine, "\n")
+    }
+}
+
+// Turn a chat request into the engine's work. None when the request is refused.
+fn start_job(mut c: Conn, options: Options, tok: Tokenizer, mut known: Vec<Conversation>, mut engine: Vec<std.sys.IoChild>) -> Option<Job> needs { std.sys.Host } {
+    let request = read_request(c.body) catch {
+        std.json.Bad { .. } => {
+            refuse(mut c, 400, "cannot read the request: it is not a chat request in JSON")
+            return .None
+        }
+    }
+    place_tools(mut known, mut request)
+    let prompt = render(request, today())
+    let tokens = encode(tok, prompt.head)
+    let mark = tokens.len()
+    for t in encode(tok, prompt.rest) {
+        tokens.push(t)
+    }
+    if tokens.len() >= context() {
+        refuse(mut c, 400, "This model's maximum context length is ${context()} tokens. However, your messages resulted in ${tokens.len()} tokens.")
+        return .None
+    }
+    let limit = if request.limit == 0 { context() } else { request.limit }
+    let line = std.bytes.Bytes.with_capacity(tokens.len() * 7 + 32)
+    line.push_str("$limit:$mark:")
+    for i in 0..tokens.len() {
+        if i > 0 {
+            line.push_byte(44)
+        }
+        line.push_u64(tokens[i].to_u64())
+    }
+    line.push_byte(10)
+    let now = std.sys.Clock.wall().ns
+    let base = "\"credit\": \"$CREDIT\", \"id\": \"chatcmpl-$now\", \"created\": ${now / 1_000_000_000}, \"model\": \"$MODEL_ID\""
+    if request.stream {
+        send(c.fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Model-Credit: $CREDIT\r\nConnection: close\r\n\r\n")
+        send(c.fd, chunk(base, "{\"role\": \"assistant\"}", "null", ""))
+    }
+    if engine.is_empty_linear() {
+        try {
+            engine.push_linear(start_engine(options)?)
+        } catch {
+            std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("cannot start the engine $path")
+        }
+    }
+    let job = Job {
+        fd: c.fd,
+        gone: false,
+        request: c.body.clone(),
+        stream: request.stream,
+        base: move base,
+        prompt_len: tokens.len(),
+        reused: 0,
+        reply: Reply.new(),
+        out: [],
+        number: 0,
+        digits: false,
+        thinking: "",
+        text: "",
+        calls: "",
+        looped: false,
+        sent: std.sys.Clock.now(),
+    }
+    if !write_engine(mut engine, line.into_str_lossy()) {
+        engine_failed(mut job, mut engine)
+        return .None
+    }
+    .Some(move job)
+}
+
+fn today() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    try {
+        std.time.format_civil(std.time.local(now)?, "%Y-%m-%d")
+    } catch {
+        std.sys.IoError { .. } => std.time.format_civil(std.time.utc(now), "%Y-%m-%d")
+    }
+}
+
+fn chunk(base: str, delta: str, finish: str, more: str) -> str {
+    "data: {$base, \"object\": \"chat.completion.chunk\", \"choices\": [{\"index\": 0, \"delta\": $delta, \"finish_reason\": $finish}]$more}\n\n"
+}
+
+fn engine_failed(mut job: Job, mut engine: Vec<std.sys.IoChild>) -> () needs { std.sys.Host } {
+    stop_engine(mut engine)
+    std.sys.Stdio.eprintln("the engine stopped")
+    let error = "{\"error\": {\"message\": \"the Puli engine stopped: see the server log\"}}"
+    if job.stream {
+        send(job.fd, "data: $error\n\n")
+    } else {
+        send_json(job.fd, 500, error)
+    }
+    finish_conn(job.fd)
+}
+
+// Pass on what the engine writes. Its reply is 'REUSED:TOKEN,TOKEN,...' and a line end. False when the reply is complete.
+fn read_engine(mut job: Job, mut engine: Vec<std.sys.IoChild>, tok: Tokenizer) -> bool needs { std.sys.Host } {
+    let data = std.bytes.Bytes.new()
+    if !read_some(mut engine, mut data) {
+        engine_failed(mut job, mut engine)
+        return false
+    }
+    let more = true
+    let deltas: Vec<Delta> = []
+    for b in data.view_of() {
+        if b >= 48 && b <= 57 {
+            job.number = job.number * 10 + b.to_u64() - 48
+            job.digits = true
+            continue
+        }
+        if job.digits {
+            let n = job.number
+            job.number = 0
+            job.digits = false
+            if b == 58 {
+                job.reused = n
+            } else if !job.looped {
+                job.out.push(n.to_u32())
+                feed(mut job.reply, tok, n.to_u32(), job.request, mut deltas)
+                if job.out.len() % 32 == 0 && looping(job.out) {
+                    job.looped = true
+                    std.sys.Stdio.eprintln("stopped a loop")
+                    write_engine(mut engine, "\n")
+                }
+            }
+        }
+        if b == 10 {
+            more = false
+        }
+    }
+    if job.gone {
+        return more
+    }
+    let ended = !job.out.is_empty() && is_stop(job.out[job.out.len() - 1])
+    if !more && !ended && job.reply.in_body && (job.reply.to == "self" || job.reply.to == "user") {
+        push_text(mut job.reply, true, mut deltas) // a call that was cut off is dropped
+    }
+    let there = pass_on(mut job, deltas)
+    if !more {
+        finish(mut job, ended)
+    } else if !there {
+        cancel(mut job, mut engine)
+    }
+    more
+}
+
+// False when the client has left.
+fn pass_on(mut job: Job, deltas: Vec<Delta>) -> bool needs { std.sys.Host } {
+    let now = std.sys.Clock.now()
+    if !job.stream {
+        for d in deltas {
+            if d.kind == "tool_calls" {
+                job.calls.push(if job.calls.is_empty() { "" } else { ", " })
+                job.calls.push(d.json[1..d.json.len() - 1])
+            } else {
+                let text = std.json.Cursor.new(d.json).as_str() ?? ""
+                if d.kind == "content" {
+                    job.text.push(text)
+                } else {
+                    job.thinking.push(text)
+                }
+            }
+        }
+        return true
+    }
+    let out = ""
+    for d in deltas {
+        out.push(chunk(job.base, "{\"${d.kind}\": ${d.json}}", "null", ""))
+    }
+    if out.is_empty() && now - job.sent > SECOND / 2 {
+        out = ": reading the prompt\n\n" // keeps the client from giving up
+    }
+    if out.is_empty() {
+        return true
+    }
+    job.sent = now
+    send(job.fd, out)
+}
+
+fn finish(mut job: Job, ended: bool) -> bool needs { std.sys.Host } {
+    let reason = if !ended { "\"length\"" } else if job.reply.calls > 0 { "\"tool_calls\"" } else { "\"stop\"" }
+    let n = job.out.len()
+    let usage = ", \"usage\": {\"prompt_tokens\": ${job.prompt_len}, \"completion_tokens\": $n, \"total_tokens\": ${job.prompt_len + n}, \"prompt_tokens_details\": {\"cached_tokens\": ${job.reused}}}"
+    let ok = if job.stream {
+        send(job.fd, "${chunk(job.base, "{}", reason, usage)}data: [DONE]\n\n")
+    } else {
+        let message = "{\"role\": \"assistant\", \"content\": ${if job.text.is_empty() { "null" } else { quoted(job.text) }}"
+        if !job.thinking.is_empty() {
+            message.push(", \"reasoning_content\": ${quoted(job.thinking)}")
+        }
+        if !job.calls.is_empty() {
+            message.push(", \"tool_calls\": [${job.calls}]")
+        }
+        send_json(job.fd, 200, "{${job.base}, \"object\": \"chat.completion\", \"choices\": [{\"index\": 0, \"message\": $message}, \"finish_reason\": $reason}]$usage}")
+    }
+    finish_conn(job.fd)
+    ok
+}
+
+// `puli-blood prompt MODEL < request.json`: the request's prompt as token ids, to check it against the model's own template.
+pub fn show_prompt(model: str) -> u8 needs { std.sys.Host } {
+    try {
+        let input = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut input)? > 0 {}
+        let tok = load_tokenizer("$model/tokenizer.json")?
+        let request = read_request(input.into_str_lossy())?
+        let prompt = render(request, today())
+        let out = std.bytes.Bytes.new()
+        for t in encode(tok, "${prompt.head}${prompt.rest}") {
+            out.push_u64(t.to_u64())
+            out.push_byte(32)
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        0
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } | TokenizerError.Unreadable { .. } => 1
+    }
+}

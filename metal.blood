@@ -1,0 +1,38 @@
+namespace puli_blood
+
+pub extern service Metal {
+    fn init() -> i64 = "mtl_init"
+    fn device_name(ctx: i64, mut out: [u8]) -> u64 = "mtl_device_name"
+    fn allocated_bytes(ctx: i64) -> u64 = "mtl_allocated_bytes"
+    fn stdin_ready() -> i32 = "mtl_stdin_ready"
+    fn time_ns() -> u64 = "mtl_time_ns"
+    fn compile(ctx: i64, src: [u8]) -> i32 = "mtl_compile"
+    fn pipeline(ctx: i64, name: [u8]) -> i32 = "mtl_pipeline"
+
+    fn buf_new(ctx: i64, nbytes: u64) -> i64 = "mtl_buf_new"
+    fn make_resident(ctx: i64) -> () = "mtl_make_resident"
+    fn buf_free(ctx: i64, buf: i64) -> () = "mtl_buf_free"
+    fn buf_write_u32(buf: i64, idx: u64, val: u32) -> () = "mtl_buf_write_u32"
+    fn buf_read_u32(buf: i64, idx: u64) -> u32 = "mtl_buf_read_u32"
+
+    fn file_open(path: [u8]) -> i32 = "mtl_file_open"
+    fn file_create(path: [u8]) -> i32 = "mtl_file_create"
+    fn file_pwrite_buf(fd: i32, file_off: u64, buf: i64, buf_off: u64, nbytes: u64) -> i64 = "mtl_file_pwrite_buf"
+    fn file_touch(fd: i32) -> () = "mtl_file_touch"
+    fn file_close(fd: i32) -> () = "mtl_file_close"
+    fn file_pread_to_buf(fd: i32, file_off: u64, buf: i64, buf_off: u64, nbytes: u64) -> i64 = "mtl_file_pread_to_buf"
+    fn file_pread_bytes(fd: i32, file_off: u64, mut out: [u8]) -> i64 = "mtl_file_pread_bytes"
+
+    fn cmd_begin(ctx: i64) -> () = "mtl_cmd_begin"
+    fn barrier(ctx: i64) -> () = "mtl_barrier"
+    fn set_pipe(ctx: i64, pid: i32) -> () = "mtl_set_pipe"
+    fn set_buf(ctx: i64, idx: u32, buf: i64, offset: u64) -> () = "mtl_set_buf"
+    fn set_u32_4(ctx: i64, idx: u32, a: u32, b: u32, c: u32, d: u32) -> () = "mtl_set_u32_4"
+    fn set_f32_4(ctx: i64, idx: u32, a: f32, b: f32, c: f32, d: f32) -> () = "mtl_set_f32_4"
+    fn dispatch_tg(ctx: i64, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) -> () = "mtl_dispatch_tg"
+    fn dispatch_threads(ctx: i64, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) -> () = "mtl_dispatch_threads"
+    fn cmd_commit_next(ctx: i64) -> () = "mtl_cmd_commit_next"
+    fn cmd_commit_wait(ctx: i64) -> () = "mtl_cmd_commit_wait"
+    fn gpu_ns(ctx: i64) -> u64 = "mtl_gpu_ns"
+    fn profile_report(ctx: i64, label: [u8]) -> () = "mtl_profile_report"
+}

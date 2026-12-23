@@ -1,0 +1,11 @@
+{
+  "name": "puli-blood-site",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "p4cs.com.br/puli", "zone_name": "p4cs.com.br" },
+    { "pattern": "p4cs.com.br/puli/*", "zone_name": "p4cs.com.br" }
+  ],
+  "assets": { "directory": "./public" }
+}

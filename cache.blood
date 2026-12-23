@@ -1,0 +1,206 @@
+namespace puli_blood
+
+// What the key-value caches hold, and copies of them on disk, so that a prompt start is read once and not again after a restart.
+// A saved file is named LENGTH-LOW-HASH.kv after its tokens, and holds the raw cache rows of those tokens.
+
+const KEEP: u64 = 4096 // rows of the window layers in a saved file: the window and room to go back
+const DISK_LIMIT: u64 = 12000000000
+const WORTH_SAVING: u64 = 1024 // tokens, about 10 s of reading
+
+pub struct Cache {
+    tokens: Vec<u32> // whose rows are in the caches
+    low: u64         // the first token whose rows the window layers still hold
+    dir: str         // of the saved files; empty turns saving off
+}
+
+@overflow(wrap)
+fn fnv(h: u64, t: u32) -> u64 {
+    (h ^ t.to_u64()) * 1099511628211
+}
+
+fn hash_tokens(tokens: [u32]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for t in tokens {
+        h = fnv(h, t)
+    }
+    h
+}
+
+pub fn open_cache(root: str, model_dir: str) -> Cache needs { std.sys.Fs } {
+    let h: u64 = 14695981039346656037
+    for b in std.bytes.of_str(model_dir) {
+        h = fnv(h, b.to_u32())
+    }
+    let dir = if root.is_empty() { "" } else { "$root/v1-$h" }
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => {
+                dir = ""
+            }
+        }
+    }
+    Cache { tokens: [], low: 0, dir: dir }
+}
+
+// Copy rows from..to of one ring buffer between memory and the file. Returns the next file offset, or 0 when the copy fails.
+fn copy_rows(fd: i32, save: bool, at: u64, buf: i64, cap: u64, row: u64, from: u64, to: u64) -> u64 needs { Metal } {
+    let pos = from
+    let off = at
+    while pos < to {
+        let slot = pos % cap
+        let n = std.num.min(cap - slot, to - pos)
+        let done = if save { Metal.file_pwrite_buf(fd, off, buf, slot * row, n * row) } else { Metal.file_pread_to_buf(fd, off, buf, slot * row, n * row) }
+        if done < 0 {
+            return 0
+        }
+        pos += n
+        off += n * row
+    }
+    off
+}
+
+fn copy_all(model: PuliModel, drafter: Option<Drafter>, fd: i32, save: bool, n: u64, low: u64) -> bool needs { Metal } {
+    let off: u64 = 4096 // never 0, which means failure
+    for l in model.layers {
+        for buf in [l.k_cache, l.v_cache] {
+            off = copy_rows(fd, save, off, buf, l.cache_cap.to_u64(), KV_DIM.to_u64() * 2, if l.is_local { low } else { 0 }, n)
+            if off == 0 {
+                return false
+            }
+        }
+    }
+    if drafter is .Some(dr) {
+        for l in dr.layers {
+            for buf in [l.k_cache, l.v_cache] {
+                off = copy_rows(fd, save, off, buf, DRAFT_CAP.to_u64(), DRAFT_KV.to_u64() * 2, low, n)
+                if off == 0 {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// Save the rows of the first n tokens, unless that is done already. Failing only costs time later.
+pub fn save_cache(cache: Cache, model: PuliModel, drafter: Option<Drafter>, n: u64) -> () needs { std.sys.Fs, std.sys.Stdio, Metal } {
+    if cache.dir.is_empty() || n < WORTH_SAVING || n > cache.tokens.len() {
+        return
+    }
+    let low = std.num.max(cache.low, if n > KEEP { n - KEEP } else { 0 })
+    if low > 0 && low + SLIDING_WIN.to_u64() > n {
+        return
+    }
+    let path = "${cache.dir}/$n-$low-${hash_tokens(cache.tokens.view_of()[0..n])}.kv"
+    if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true } {
+        return
+    }
+    let t0 = Metal.time_ns()
+    let temp = "${cache.dir}/partial"
+    let fd = Metal.file_create(std.bytes.of_str(temp).view_of())
+    if fd < 0 {
+        return
+    }
+    let ok = copy_all(model, drafter, fd, true, n, low)
+    Metal.file_close(fd)
+    try {
+        if ok {
+            std.sys.Fs.rename(temp, path)?
+            std.sys.Stdio.eprintln("[puli-blood] saved $n tokens in ${(Metal.time_ns() - t0) / 1000000}ms")
+            drop_oldest(cache.dir)?
+        } else {
+            std.sys.Fs.remove(temp)?
+        }
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("[puli-blood] could not save $path")
+    }
+}
+
+fn drop_oldest(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let total: u64 = 0
+        let oldest = ""
+        let oldest_time = std.time.Timestamp { ns: 0 }
+        for e in std.sys.Fs.list(dir)? {
+            let path = "$dir/${e.name}"
+            let s = std.sys.Fs.lstat(path)?
+            total += s.len
+            if oldest.is_empty() || s.modified.ns < oldest_time.ns {
+                oldest = path
+                oldest_time = s.modified
+            }
+        }
+        if total <= DISK_LIMIT {
+            return
+        }
+        std.sys.Fs.remove(oldest)?
+    }
+}
+
+// Make the caches hold as long a start of the prompt as possible, but not all of it. Returns its length; cache.tokens is that start.
+pub fn reuse(mut cache: Cache, model: PuliModel, drafter: Option<Drafter>, prompt: [u32]) -> u64 needs { std.sys.Fs, std.sys.Stdio, Metal } {
+    let hit: u64 = 0
+    while hit < cache.tokens.len() && hit + 1 < prompt.len() && cache.tokens[hit] == prompt[hit] {
+        hit += 1
+    }
+    if cache.low > 0 && hit < cache.low + SLIDING_WIN.to_u64() {
+        hit = 0
+    }
+    // Another conversation: keep this one's rows for when it comes back.
+    if cache.tokens.len() > hit + WORTH_SAVING {
+        save_cache(cache, model, drafter, cache.tokens.len())
+    }
+
+    let best = hit + WORTH_SAVING / 4
+    let best_low: u64 = 0
+    let best_path = ""
+    if !cache.dir.is_empty() {
+        let hashes: Vec<u64> = Vec.with_capacity(prompt.len())
+        let h: u64 = 14695981039346656037
+        for t in prompt {
+            hashes.push(h)
+            h = fnv(h, t)
+        }
+        let entries = std.sys.Fs.list(cache.dir) catch {
+            std.sys.IoError { .. } => []
+        }
+        for e in entries {
+            let parts = e.name.replace(".kv", "").split("-")
+            if parts.len() == 3 {
+                let n = std.num.parse_u64(parts[0]) ?? 0
+                if n > best && n < prompt.len() && parts[2] == "${hashes[n]}" {
+                    best = n
+                    best_low = std.num.parse_u64(parts[1]) ?? 0
+                    best_path = "${cache.dir}/${e.name}"
+                }
+            }
+        }
+    }
+    if !best_path.is_empty() {
+        let t0 = Metal.time_ns()
+        let fd = Metal.file_open(std.bytes.of_str(best_path).view_of())
+        let ok = fd >= 0 && copy_all(model, drafter, fd, false, best, best_low)
+        if fd >= 0 {
+            Metal.file_touch(fd)
+            Metal.file_close(fd)
+        }
+        hit = if ok { best } else { 0 }
+        cache.low = if ok { best_low } else { 0 }
+        std.sys.Stdio.eprintln("[puli-blood] loaded $hit tokens in ${(Metal.time_ns() - t0) / 1000000}ms")
+    }
+    if hit == 0 {
+        cache.low = 0
+    }
+    cache.tokens.clear()
+    for i in 0..hit {
+        cache.tokens.push(prompt[i])
+    }
+    hit
+}
+
+// Rows up to `end` were written, over the oldest ones when the ring is full.
+pub fn wrote(mut cache: Cache, end: u64) -> () {
+    if end > SLIDING_CAP.to_u64() {
+        cache.low = std.num.max(cache.low, end - SLIDING_CAP.to_u64())
+    }
+}
